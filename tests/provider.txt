@@ -24,6 +24,10 @@ pub fn main() {
             formula: "cyriltovena/tap/pulse", bundle_id: "dev.cyriltovena.pulse"
         }
         let mode = Loop.mode()
+        if mode >= 5 {
+            config.formula = "cyriltovena/tap/leech"
+            config.bundle_id = "com.github.cyriltovena.leech"
+        }
         if mode == 0 {
             let .Some(s) = Session.check(config) else { assert false; return }
             for _i in 0..1000 {
@@ -62,5 +66,11 @@ pub fn main() {
         assert result.status is .RestartRequired
         let .Homebrew(request) = u.restart(false) else { assert false; return }
         assert !request.finish(false) && !request.finish(true)
+        assert u.poll(Policy { busy: false }).status is .RestartRequired
+        if mode == 6 {
+            let .Homebrew(fresh) = u.restart(false) else { assert false; return }
+            assert !request.finish(true) && fresh.finish(true) && !fresh.finish(true)
+            assert u.poll(Policy {}).status is .Restarting
+        }
     }
 }

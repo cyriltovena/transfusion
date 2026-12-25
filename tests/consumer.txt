@@ -17,7 +17,10 @@ pub fn main() {
         assert !u.install(false)
         match u.restart(false) {
             .Homebrew(q) => {
+                // Keep both branches in the optimized test binary. The veto
+                // consumes the request, so even a late approval must fail.
                 assert !q.finish(false)
+                assert !q.finish(true)
                 assert false
             }
             .Failed(.Configuration) => { assert std.os.target() == .MacOs }

@@ -54,12 +54,12 @@ PLIST
         fi
     done
 done
-"$tmp/test" "$tmp"
-for i in {1..30}; do
-    if [[ -f $tmp/relaunched ]]; then break; fi
-    sleep 0.1
+# Use separate installations so each host can upgrade its own test binary.
+for mode in veto approve; do
+    cp -R "$tmp/opt/homebrew" "$tmp/$mode"
+    printf '#!/bin/sh\necho launched >> "%s/%s.log"\n' "$tmp" "$mode" > "$tmp/$mode/Cellar/leech/2.0.0/bin/leech"
 done
-test -f "$tmp/relaunched"
+"$tmp/test" "$tmp"
 echo "Native fixtures passed"
 
 # A cask receipt names the staged path. Homebrew leaves a link there to the installed app.
@@ -147,11 +147,10 @@ assert s.count('NSString *exe = runningExecutable();') == 1
 assert s.count('@[@"/opt/homebrew", @"/usr/local"]') == 1
 s = s.replace('NSString *exe = runningExecutable();', '''
         NSString *prefix = canonical(@(getenv("TEST_PREFIX")));
-        NSString *exe = [prefix stringByAppendingString:@"/Apps/Pulse.app/Contents/MacOS/Pulse"];''')
+        NSString *suffix = atoi(getenv("TEST_MODE")) >= 5 ? @"/Cellar/leech/1.0.0/bin/leech" :
+            @"/Apps/Pulse.app/Contents/MacOS/Pulse";
+        NSString *exe = [prefix stringByAppendingString:suffix];''')
 s = s.replace('@[@"/opt/homebrew", @"/usr/local"]', '@[prefix]')
-# A veto through the public Blood API must never reach the real helper.
-s = s.replace('static BOOL waitForExit(NSString *path) {',
-              'static BOOL waitForExit(NSString *path) { abort();')
 path.write_text(s + '''
 void tf_test_step(void) {
     @autoreleasepool {
@@ -183,4 +182,15 @@ test ! -f "$prefix/upgraded"
 rm "$prefix/change-pin"
 TEST_MODE=3 "$tmp/host-test"
 test -f "$prefix/upgraded"
+# Exercise the real helper only with disposable executables. The second
+# host vetoes once and then grants a fresh approval before exit.
+TEST_PREFIX="$tmp/veto" TEST_MODE=5 "$tmp/host-test"
+TEST_PREFIX="$tmp/approve" TEST_MODE=6 "$tmp/host-test"
+for i in {1..50}; do
+    if [[ -f $tmp/approve.log && -f $tmp/relaunched ]]; then break; fi
+    sleep 0.1
+done
+test -f "$tmp/relaunched"
+test ! -e "$tmp/veto.log"
+test "$(cat "$tmp/approve.log")" = launched
 echo "Blood provider bridge passed"
