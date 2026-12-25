@@ -13,40 +13,37 @@ static NSString *runningExecutable(void) {
 
 static const size_t maxBody = 1024 * 1024;
 
-static TFState responseState(NSHTTPURLResponse *http, NSURL *expected) {
-    if (![http isKindOfClass:NSHTTPURLResponse.class] || ![http.URL isEqual:expected]) return TFBadResponse;
-    if (http.statusCode == 200) return TFResponse;
-    if (http.statusCode == 429 || (http.statusCode == 403 &&
-        ([[http valueForHTTPHeaderField:@"X-RateLimit-Remaining"] isEqual:@"0"] ||
-         [http valueForHTTPHeaderField:@"Retry-After"]))) return TFRateLimit;
-    return TFHttp;
+// Keep date parsing in Foundation. Blood interprets the headers and applies
+// the retry limits. Preserve a malformed Retry-After as present.
+typedef struct {
+    uint64_t now, seconds, deadline, reset;
+    bool hasRetry, hasRemaining, exhausted;
+} TFHeaders;
+
+static uint64_t decimalHeader(NSString *value) {
+    if (value.length > 10) return 0;
+    for (NSUInteger i = 0; i < value.length; ++i) {
+        unichar c = [value characterAtIndex:i];
+        if (c < '0' || c > '9') return 0;
+    }
+    return value.longLongValue;
 }
 
-// Return a delay at receipt, never an absolute deadline or a retry instruction.
-// Ignore excessive delays instead of shortening a server's minimum wait.
-static uint64_t retryDelay(NSHTTPURLResponse *http, NSTimeInterval now) {
-    NSString *value = [http valueForHTTPHeaderField:@"Retry-After"];
-    BOOL reset = value == nil;
-    if (reset) {
-        NSString *remaining = [http valueForHTTPHeaderField:@"X-RateLimit-Remaining"];
-        if (remaining && ![remaining isEqual:@"0"]) return 0;
-        value = [http valueForHTTPHeaderField:@"X-RateLimit-Reset"];
-    }
-    NSTimeInterval delay;
-    if (value.length <= 10 && matches(value, @"[0-9]+")) {
-        delay = value.longLongValue - (reset ? now : 0);
-    } else if (!reset && value.length == 29) {
+static TFHeaders headers(NSHTTPURLResponse *http, uint64_t now) {
+    NSString *retry = [http valueForHTTPHeaderField:@"Retry-After"];
+    NSString *remaining = [http valueForHTTPHeaderField:@"X-RateLimit-Remaining"];
+    TFHeaders h = {now, decimalHeader(retry), 0, decimalHeader([http valueForHTTPHeaderField:@"X-RateLimit-Reset"]),
+                   retry != nil, remaining != nil, [remaining isEqual:@"0"]};
+    if (retry.length == 29) {
         NSDateFormatter *formatter = [NSDateFormatter new];
         formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
         formatter.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
         formatter.dateFormat = @"EEE, dd MMM yyyy HH:mm:ss 'GMT'";
-        NSDate *date = [formatter dateFromString:value];
-        if (!date || ![[formatter stringFromDate:date] isEqual:value]) return 0;
-        delay = date.timeIntervalSince1970 - now;
-    } else {
-        return 0;
+        NSDate *date = [formatter dateFromString:retry];
+        if (date.timeIntervalSince1970 > 0 && [[formatter stringFromDate:date] isEqual:retry])
+            h.deadline = date.timeIntervalSince1970;
     }
-    return delay > 0 && delay <= 86400 ? (uint64_t)ceil(delay) : 0;
+    return h;
 }
 
 typedef NSBundle *(*TFDirectProbe)(NSDictionary *, NSString *);
@@ -54,6 +51,7 @@ typedef NSBundle *(*TFDirectProbe)(NSDictionary *, NSString *);
 @interface TFSession : NSObject <NSURLSessionDataDelegate>
 @property uint64_t token, http, percent, pendingQuit, retryAfter;
 @property TFState state;
+@property TFHeaders headers;
 @property TFSource source;
 @property TFDirectProbe directProbe;
 @property(copy) NSDictionary *config;
@@ -113,8 +111,7 @@ static dispatch_queue_t inspectionQueue(void) {
 
 - (NSURL *)releaseURL {
     NSString *repo = self.config[@"repo"];
-    if (!matches(repo, @"[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}") ||
-        [repo.lastPathComponent isEqual:@"."] || [repo.lastPathComponent isEqual:@".."]) {
+    if (!repo.length) {
         self.state = TFConfiguration;
         return nil;
     }
@@ -158,8 +155,12 @@ static dispatch_queue_t inspectionQueue(void) {
 }
 - (void)complete:(NSHTTPURLResponse *)http expected:(NSURL *)url error:(NSError *)error {
     self.http = [http isKindOfClass:NSHTTPURLResponse.class] ? http.statusCode : 0;
-    self.state = error ? TFNetwork : responseState(http, url);
-    self.retryAfter = self.state == TFRateLimit ? retryDelay(http, NSDate.date.timeIntervalSince1970) : 0;
+    if (error) self.state = TFNetwork;
+    else if (!self.http || ![http.URL isEqual:url]) self.state = TFBadResponse;
+    else {
+        self.headers = headers(http, NSDate.date.timeIntervalSince1970);
+        self.state = TFResponse;
+    }
 }
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
     if (self.state != TFChecking) return;
@@ -179,7 +180,7 @@ static dispatch_queue_t inspectionQueue(void) {
             if (self.state != TFChecking) return;
             self.keg = keg;
             self.source = source;
-            self.state = self.next.length ? TFAvailable : TFCurrent;
+            self.state = source == TFNeedsInfo ? TFInspect : (self.next.length ? TFAvailable : TFCurrent);
         });
     });
 }
@@ -188,10 +189,13 @@ static dispatch_queue_t inspectionQueue(void) {
     [self transition:TFInstalling percent:101];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         if (self.keg) {
-            NSString *path = [self.keg upgrade:self.next];
+            TFSource result = [self.keg probe:self.next];
             dispatch_async(dispatch_get_main_queue(), ^{
-                self.launchPath = path;
-                [self transition:path ? TFRestartRequired : TFUpgrade percent:path ? 100 : 101];
+                if (result == TFNeedsInfo) self.state = TFRecheck;
+                else {
+                    self.source = result;
+                    [self transition:TFUpgrade percent:101];
+                }
             });
         } else {
             NSBundle *plugin = directInstaller(self.config, runningExecutable());
@@ -214,6 +218,7 @@ static TFSession *session(uint64_t token) {
 
 static BOOL occupied(void) {
     return current.state == TFChecking || current.state == TFResponse ||
+        current.state == TFInspect || current.state == TFRecheck ||
         current.state == TFInstalling || current.state == TFRestartRequired ||
         (current.state == TFRestarting && !current.simulate) || driver.sessionInProgress;
 }
@@ -270,89 +275,73 @@ static bool startCheck(TFSession *owner, BOOL automatic) {
     return true;
 }
 
-bool tf_start(uint64_t id) {
-    @autoreleasepool { return startCheck(session(id), NO); }
+bool tf_start(uint64_t id, bool automatic) {
+    @autoreleasepool { return startCheck(session(id), automatic); }
 }
 
 bool tf_cancel(uint64_t id) {
     TFSession *s = session(id);
-    if (s.state != TFChecking && s.state != TFResponse) return false;
+    if (s.state != TFChecking && s.state != TFResponse && s.state != TFInspect) return false;
     s.state = TFCancelled;
     s.automatic = NO;
     [s.request cancel];
     s.data = nil;
     s.savedRelease = nil;
+    s.keg = nil;
+    s.source = TFUnknown;
     return true;
 }
 
-bool tf_automatic(uint64_t id, bool enabled, bool busy) {
+bool tf_due(uint64_t id) {
+    TFSession *s = session(id);
+    return s && (s.simulate ? s.state == TFIdle : NSProcessInfo.processInfo.systemUptime >= nextCheck);
+}
+bool tf_background(uint64_t id) { return session(id).automatic; }
+void tf_manual(uint64_t id) { session(id).automatic = NO; }
+void tf_veto(uint64_t id) { session(id).pendingQuit = 0; }
+void tf_tick(uint64_t id) {
     @autoreleasepool {
         TFSession *s = session(id);
-        if (!s) return false;
-        // An observed veto invalidates the outstanding approval, even after
-        // the host becomes idle again. Only another explicit request can retry.
-        if (busy) s.pendingQuit = 0;
-        if (!enabled && s.automatic) {
-            // Cancel before the fixture advances or Blood consumes a queued response.
-            if (tf_cancel(id)) return false;
-            s.automatic = NO;
-        }
-        BOOL due = s.simulate ? s.state == TFIdle : NSProcessInfo.processInfo.systemUptime >= nextCheck;
-        if (enabled && due && startCheck(s, YES)) return true;
         if (s.simulate) s.simulate(s);
-        return s.automatic;
     }
 }
 
-static void respond(TFSession *s, uint64_t http, const uint8_t *body, size_t length, uint64_t retry) {
-    NSURL *url = [s releaseURL];
-    if (!url) return;
-    if (http == 0) {
-        s.state = TFNetwork;
-    } else if (http < 100 || http > 599 || length > maxBody) {
-        s.state = TFBadResponse;
-    } else {
-        NSDictionary *headers = retry ? @{@"Retry-After": @(retry).stringValue} : nil;
-        NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:http
-            HTTPVersion:@"HTTP/1.1" headerFields:headers];
-        [s complete:response expected:url error:nil];
-        if (s.state == TFResponse) s.data = [NSMutableData dataWithBytes:body length:length];
-    }
+typedef struct {
+    uint64_t response, http, retry, source, installed, restarted;
+} TFScript;
+
+static void respond(TFSession *s, TFScript plan, NSData *data) {
+    s.state = plan.response;
+    s.http = plan.http;
+    s.source = plan.source;
+    s.headers = (TFHeaders){.seconds = plan.retry, .hasRetry = plan.retry != 0};
+    s.data = data.mutableCopy;
 }
 
-uint64_t tf_fixture(const uint8_t *bytes, size_t count, uint64_t http, const uint8_t *body, size_t length) {
+uint64_t tf_fixture(const uint8_t *bytes, size_t count, const TFScript *plan, const uint8_t *body, size_t length) {
     @autoreleasepool {
         TFSession *s = begin(bytes, count);
-        respond(s, http, body, length, 0);
+        if (!s) return 0;
+        respond(s, *plan, plan->http == 200 ? [NSData dataWithBytes:body length:length] : nil);
         return s.token;
     }
 }
 
-// Only the explicit fixture constructor links the simulated provider. A fixture
-// has no live probe, keg or driver. Its clock advances only on a host poll.
-uint64_t tf_simulate(const uint8_t *bytes, size_t count, uint64_t http, const uint8_t *body,
-                     size_t length, TFSource source, TFState failure, uint64_t retry) {
+// Capture a value copy, never a pointer into a Blood callback's stack frame.
+// Only the explicit fixture constructor links the simulated provider.
+uint64_t tf_simulate(const uint8_t *bytes, size_t count, const TFScript *script, const uint8_t *body, size_t length) {
     @autoreleasepool {
         TFSession *owner = begin(bytes, count);
         if (!owner) return 0;
-        NSData *input = length <= maxBody ? [NSData dataWithBytes:body length:length] : nil;
+        TFScript plan = *script;
+        NSData *input = plan.http == 200 ? [NSData dataWithBytes:body length:length] : nil;
         owner.simulate = ^(TFSession *s) {
-            if (s.state == TFChecking) {
-                respond(s, http, input.bytes, length, retry);
-                if (s.state == TFResponse) s.source = source;
-            } else if (s.state == TFInstalling) {
-                if (!s.percent) {
-                    s.percent = 50;
-                } else if (failure == TFUpgrade || failure == TFSignature) {
-                    s.state = failure;
-                    s.percent = 101;
-                } else {
-                    s.state = TFRestartRequired;
-                    s.percent = 100;
-                }
-            } else if (s.state == TFRestarting && failure == TFRelaunch) {
-                s.state = TFRelaunch;
-            }
+            if (s.state == TFChecking) respond(s, plan, input);
+            else if (s.state == TFInstalling && !s.percent) s.percent = 50;
+            else if (s.state == TFInstalling) {
+                s.state = plan.installed;
+                s.percent = s.state == TFRestartRequired ? 100 : 101;
+            } else if (s.state == TFRestarting) s.state = plan.restarted;
         };
         return owner.token;
     }
@@ -363,6 +352,13 @@ uint64_t tf_state(uint64_t id) {
     if (!id) return TFConfiguration;
     return session(id) ? current.state : TFCancelled;
 }
+TFHeaders tf_headers(uint64_t id) { return session(id).headers; }
+void tf_reject(uint64_t id, bool limited, uint64_t delay) {
+    if (tf_state(id) != TFResponse) return;
+    current.data = nil;
+    current.retryAfter = delay;
+    current.state = limited ? TFRateLimit : TFHttp;
+}
 uint64_t tf_source(uint64_t id) { return session(id).source; }
 uint64_t tf_http(uint64_t id) { return session(id).http; }
 uint64_t tf_retry_after(uint64_t id) { return session(id).retryAfter; }
@@ -370,17 +366,24 @@ uint64_t tf_progress(uint64_t id) { return session(id) ? current.percent : 101; 
 
 // A response is readable only until the first poll consumes it. Later
 // callbacks see only the validated Release, never the original GitHub JSON.
-static NSData *payload(uint64_t token, bool installed) {
+static NSData *payload(uint64_t token, uint64_t field) {
     TFSession *s = session(token);
-    if (installed) return [s.config[@"current"] dataUsingEncoding:NSUTF8StringEncoding];
-    return s.state == TFResponse ? s.data : s.savedRelease;
+    switch (field) {
+        case 0: return s.state == TFResponse ? s.data : s.savedRelease;
+        case 1: return [s.config[@"current"] dataUsingEncoding:NSUTF8StringEncoding];
+        case 2: return s.keg.info;
+        case 3: return [s.keg.formula dataUsingEncoding:NSUTF8StringEncoding];
+        case 4: return [s.keg.version dataUsingEncoding:NSUTF8StringEncoding];
+        case 5: return [s.next dataUsingEncoding:NSUTF8StringEncoding];
+        default: return nil;
+    }
 }
-uint64_t tf_size(uint64_t id, bool installed) {
-    @autoreleasepool { return payload(id, installed).length; }
+uint64_t tf_size(uint64_t id, uint64_t field) {
+    @autoreleasepool { return payload(id, field).length; }
 }
-bool tf_read(uint64_t id, bool installed, uint8_t *out, size_t size) {
+bool tf_read(uint64_t id, uint64_t field, uint8_t *out, size_t size) {
     @autoreleasepool {
-        NSData *bytes = payload(id, installed);
+        NSData *bytes = payload(id, field);
         if (!size || size != bytes.length) return false;
         [bytes getBytes:out length:size];
         return true;
@@ -408,6 +411,40 @@ void tf_resolve(uint64_t id, const uint8_t *target, size_t size, bool valid,
         });
     }
 }
+bool tf_cask(uint64_t id) { return session(id).keg.caskExecutable != nil; }
+
+static TFSource checkedSource(uint64_t result) {
+    return result == TFReady || result == TFUnavailable || result == TFPinned ? result : TFInspectionFailed;
+}
+
+void tf_inspected(uint64_t id, uint64_t result) {
+    if (tf_state(id) != TFInspect) return;
+    current.keg.info = nil;
+    current.source = checkedSource(result);
+    current.state = TFAvailable;
+}
+
+// Only the full Updater can consume the second inspection. Move out of
+// TFRecheck before dispatch so repeated callbacks cannot start two upgrades.
+void tf_upgrade(uint64_t id, uint64_t result) {
+    TFSession *s = session(id);
+    if (s.state != TFRecheck || s.directProbe != directInstaller || !s.keg.info) return;
+    s.keg.info = nil;
+    s.source = checkedSource(result);
+    if (s.source != TFReady) {
+        [s transition:TFUpgrade percent:101];
+        return;
+    }
+    s.state = TFInstalling;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *path = [s.keg upgrade:s.next];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            s.launchPath = path;
+            [s transition:path ? TFRestartRequired : TFUpgrade percent:path ? 100 : 101];
+        });
+    });
+}
+
 bool tf_install(uint64_t id) {
     if (tf_state(id) != TFAvailable ||
         (current.source != TFReady && current.source != TFDirect)) return false;
@@ -435,28 +472,24 @@ static BOOL waitForExit(NSString *path) {
     return [task launchAndReturnError:nil];
 }
 
-// Wire result: zero for no handoff, one for Sparkle, otherwise a unique
-// Homebrew request. Never start the helper while the host can still veto.
-uint64_t tf_restart(uint64_t id, bool busy) {
+// Reserve an attempt without starting the helper while the host can veto.
+uint64_t tf_request_quit(uint64_t id) {
     static uint64_t serial = 1;
     TFSession *s = session(id);
-    if (busy) {
-        s.pendingQuit = 0;
-        return 0;
-    }
-    if (s.state != TFRestartRequired || s.pendingQuit) return 0;
-    if (s.source == TFReady && serial != UINT64_MAX) {
-        s.pendingQuit = ++serial;
-        return s.pendingQuit;
-    }
-    if (s.source == TFDirect && (s.simulate || driver.readyToRestart)) {
-        s.state = TFRestarting;
-        if (s.simulate) s.simulate(s);
-        else [driver approve];
-        return s.state == TFRestarting ? 1 : 0;
-    }
-    s.state = TFRelaunch;
-    return 0;
+    if (s.state != TFRestartRequired || s.source != TFReady || s.pendingQuit) return 0;
+    if (serial == UINT64_MAX) { s.state = TFRelaunch; return 0; }
+    s.pendingQuit = ++serial;
+    return s.pendingQuit;
+}
+
+bool tf_approve_sparkle(uint64_t id) {
+    TFSession *s = session(id);
+    if (s.state != TFRestartRequired || s.source != TFDirect) return false;
+    s.state = TFRestarting;
+    if (s.simulate) s.simulate(s);
+    else if (driver.readyToRestart) [driver approve];
+    else s.state = TFRelaunch;
+    return s.state == TFRestarting;
 }
 
 bool tf_finish_quit(uint64_t request, bool approved) {

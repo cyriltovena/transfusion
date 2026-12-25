@@ -78,6 +78,13 @@ set -eu
 cd "$(dirname "$0")/.."
 case "$*" in
     "info --json=v2 --cask cyriltovena/tap/cyriltovena-pulse")
+        if [ -f change-pin ]; then
+            if [ -f checked ]; then
+                echo '{"casks":[{"full_token":"cyriltovena/tap/cyriltovena-pulse","installed":"1.0.0","version":"2.0.0","outdated":true,"pinned":true}]}'
+                exit 0
+            fi
+            touch checked
+        fi
         if [ -f untrusted ]; then
             echo "Refusing to load cask cyriltovena-pulse from untrusted tap cyriltovena/tap." >&2
             exit 1
@@ -113,3 +120,62 @@ cp -R "$prefix/Apps" "$prefix/Copy"
 if grep -q 'Refusing to load cask' "$tmp/cask-stderr"; then exit 1; fi
 test ! -e "$tmp/vetoed-relaunch"
 echo "Cask fixtures passed"
+
+# Exercise the real asynchronous bridge. Only the executable, prefixes and
+# GitHub reply are replaced, in a disposable copy with no production switches.
+mkdir "$tmp/host"
+cp -R native package.blood package.lock *.blood "$tmp/host/"
+cp tests/provider.txt "$tmp/host/main.blood"
+(
+    cd "$tmp/host"
+    python3 - <<'PY'
+from pathlib import Path
+path = Path("native/updater.m")
+s = path.read_text()
+a = s.index("- (void)fetch {")
+b = s.index("- (void)URLSession:", a)
+s = s[:a] + r'''
+- (void)fetch {
+    NSString *json = @"{\"tag_name\":\"v2.0.0\",\"draft\":false,\"prerelease\":false,\"body\":null}";
+    self.http = 200;
+    self.data = [[json dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
+    self.state = TFResponse;
+}
+''' + s[b:]
+assert s.count('NSString *exe = runningExecutable();') == 1
+assert s.count('@[@"/opt/homebrew", @"/usr/local"]') == 1
+s = s.replace('NSString *exe = runningExecutable();', '''
+        NSString *prefix = canonical(@(getenv("TEST_PREFIX")));
+        NSString *exe = [prefix stringByAppendingString:@"/Apps/Pulse.app/Contents/MacOS/Pulse"];''')
+s = s.replace('@[@"/opt/homebrew", @"/usr/local"]', '@[prefix]')
+path.write_text(s + '''
+void tf_test_step(void) {
+    @autoreleasepool {
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.01]];
+    }
+}
+uint64_t tf_test_mode(void) { return atoi(getenv("TEST_MODE")); }
+''')
+PY
+    blood build transfusion.main --release -o "$tmp/host-test"
+)
+prefix="$tmp/bridge"
+mkdir -p "$prefix"/{Apps/Pulse.app/Contents/MacOS,bin}
+cp /usr/bin/true "$prefix/Apps/Pulse.app/Contents/MacOS/Pulse"
+cp "$tmp/cask/bin/brew" "$prefix/bin/brew"
+"$prefix/bin/brew" init
+export TEST_PREFIX="$prefix"
+TEST_MODE=0 "$tmp/host-test"
+for mode in malformed incomplete untrusted empty failed; do
+    touch "$prefix/$mode"
+    TEST_MODE=1 "$tmp/host-test"
+    rm "$prefix/$mode"
+    test ! -f "$prefix/upgraded"
+done
+touch "$prefix/change-pin"
+TEST_MODE=2 "$tmp/host-test"
+test ! -f "$prefix/upgraded"
+rm "$prefix/change-pin"
+TEST_MODE=3 "$tmp/host-test"
+test -f "$prefix/upgraded"
+echo "Blood provider bridge passed"

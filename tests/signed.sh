@@ -74,8 +74,8 @@ static void checkDriver(id instance) {
 #endif
     }];
     assert(phase == TFRestartRequired && choice == -1 && ![d updaterShouldRelaunchApplication:item]);
-    assert(tf_restart(1, false) == 1 && tf_state(1) == TFRestarting && !d.readyToRestart);
-    assert(!tf_restart(1, false));
+    assert(tf_approve_sparkle(1) == 1 && tf_state(1) == TFRestarting && !d.readyToRestart);
+    assert(!tf_approve_sparkle(1));
     [d showInstallingUpdateWithApplicationTerminated:NO retryTerminatingApplication:^{ assert(false); }];
 #ifdef TF_BLOOD_UI
     unsigned quits = 0;

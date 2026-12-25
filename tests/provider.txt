@@ -1,0 +1,59 @@
+namespace transfusion
+
+priv extern service Loop {
+    fn step() = "tf_test_step"
+    fn mode() -> u64 = "tf_test_mode"
+}
+
+priv fn wait_for_result(u: Updater) -> Snapshot needs { Loop, Native } {
+    let idle = Policy { busy: false }
+    for _i in 0..1000 {
+        Loop.step()
+        let snapshot = u.poll(idle)
+        if snapshot.status is .Checking || snapshot.status is .Installing { continue }
+        return snapshot
+    }
+    assert false
+    u.poll(idle)
+}
+
+pub fn main() {
+    provide { Loop, Native } {
+        let config = Config {
+            repo: "owner/repo", current: "1.0.0",
+            formula: "cyriltovena/tap/pulse", bundle_id: "dev.cyriltovena.pulse"
+        }
+        let mode = Loop.mode()
+        if mode == 0 {
+            let .Some(s) = Session.check(config) else { assert false; return }
+            for _i in 0..1000 {
+                Loop.step()
+                let result = s.poll()
+                if result.status is .Checking { continue }
+                assert result.status is .Available && result.installation is .Homebrew(.Ready)
+                assert result.action is .ShowRelease
+                return
+            }
+            assert false
+        }
+        let u = Updater.new(config)
+        assert u.check()
+        let first = wait_for_result(u)
+        assert first.status is .Available && first.release is .Some(r) && r.tag == "v2.0.0"
+        if mode == 1 {
+            assert first.installation is .Homebrew(.InspectionFailed) && !u.install(false)
+            return
+        }
+        assert first.action is .UpgradeFormula && !u.install(true) && u.install(false)
+        assert !u.cancel() && !u.install(false)
+        let result = wait_for_result(u)
+        if mode == 2 {
+            assert result.status is .Failed(.Upgrade) && result.installation is .Homebrew(.Pinned)
+            assert u.restart(false) is .Failed(.Upgrade)
+            return
+        }
+        assert result.status is .RestartRequired
+        let .Homebrew(request) = u.restart(false) else { assert false; return }
+        assert !request.finish(false) && !request.finish(true)
+    }
+}

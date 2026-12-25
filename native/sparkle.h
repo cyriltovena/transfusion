@@ -28,7 +28,6 @@ static NSBundle *directApp(NSDictionary *config, NSString *exe) {
     if (![parent isEqual:@"/Applications"] &&
         ![parent isEqual:[NSHomeDirectory() stringByAppendingString:@"/Applications"]]) return nil;
     NSString *version = config[@"current"];
-    if ([version hasPrefix:@"v"]) version = [version substringFromIndex:1];
     if (!config[@"bundle_id"] || ![path.pathExtension isEqual:@"app"] ||
         ![canonical(path) isEqual:path] || ![exe isEqual:app.executablePath] ||
         ![app.bundleIdentifier isEqual:config[@"bundle_id"]] ||

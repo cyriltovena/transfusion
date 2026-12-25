@@ -7,25 +7,24 @@ int main(int argc, char **argv) {
         NSString *prefix = canonical([NSString stringWithUTF8String:argv[1]]);
         NSString *exe = [prefix stringByAppendingString:@"/Apps/Pulse.app/Contents/MacOS/Pulse"];
         NSMutableDictionary *config = [@{@"current":@"1.0.0", @"bundle_id":@"dev.cyriltovena.pulse",
-            @"formula":@"cyriltovena/tap/pulse"} mutableCopy];
+            @"formula":@"cyriltovena/tap/pulse", @"cask":@"cyriltovena/tap/cyriltovena-pulse"} mutableCopy];
         assert(!detectKeg(config, [prefix stringByAppendingString:@"/Copy/Pulse.app/Contents/MacOS/Pulse"], @[prefix]));
         config[@"bundle_id"] = @"org.example.pulse";
         assert(!detectKeg(config, exe, @[prefix]));
         config[@"bundle_id"] = @"dev.cyriltovena.pulse";
-        config[@"formula"] = @"cyriltovena/other/pulse";
+        config[@"cask"] = @"cyriltovena/other/cyriltovena-pulse";
         assert(!detectKeg(config, exe, @[prefix]));
-        config[@"formula"] = @"cyriltovena/tap/pulse";
+        config[@"cask"] = @"cyriltovena/tap/cyriltovena-pulse";
         TFKeg *keg = detectKeg(config, exe, @[prefix]);
         assert(keg && [keg probe:nil] == TFUnavailable);
-        assert([keg probe:@"3.0.0"] == TFUnavailable);
-        assert([keg probe:@"2.0.0"] == TFReady);
+        assert([keg probe:@"2.0.0"] == TFNeedsInfo && keg.info.length);
         NSString *pin = [prefix stringByAppendingString:@"/var/homebrew/pinned_casks/cyriltovena-pulse"];
         NSFileManager *fm = NSFileManager.defaultManager;
         for (NSString *mode in @[@"untrusted", @"failed", @"empty", @"malformed", @"incomplete"]) {
             NSString *flag = [prefix stringByAppendingPathComponent:mode];
             assert([fm createFileAtPath:flag contents:nil attributes:nil]);
-            assert([keg probe:@"2.0.0"] == TFInspectionFailed);
-            assert(![keg upgrade:@"2.0.0"]);
+            BOOL hasBody = [mode isEqual:@"malformed"] || [mode isEqual:@"incomplete"];
+            assert([keg probe:@"2.0.0"] == (hasBody ? TFNeedsInfo : TFInspectionFailed));
             assert(![fm fileExistsAtPath:[prefix stringByAppendingString:@"/upgraded"]]);
             assert([fm removeItemAtPath:flag error:nil]);
         }

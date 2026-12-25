@@ -1,0 +1,40 @@
+namespace transfusion
+
+test "formula inspection requires a single matching installed formula and stable target" {
+    let json = r#"{"formulae":[{"full_name":"a/b/c","linked_keg":"1.0.0","versions":{"stable":"2.0.0"},"pinned":false,"outdated":true}]}"#
+    let expected = BrewTarget { name: "a/b/c", installed: "1.0.0", target: "2.0.0", cask: false }
+    assert inspect_brew(json, expected) is .Ready
+    assert inspect_brew(json.replace("2.0.0", "3.0.0"), expected) is .Unavailable
+    assert inspect_brew(json.replace("a/b/c", "a/b/d"), expected) is .InspectionFailed
+    assert inspect_brew(json.replace("1.0.0", "1.0.1"), expected) is .InspectionFailed
+    assert inspect_brew(json.replace("false", "true"), expected) is .Pinned
+    assert inspect_brew(json.replace("true", "false"), expected) is .Unavailable
+    assert inspect_brew(json.replace("true", "1"), expected) is .InspectionFailed
+}
+
+test "cask inspection keeps corrupt and failed replies distinct from stale versions" {
+    let row = r#"{"full_token":"a/b/a-c","installed":"1.0.0","version":"2.0.0","outdated":true,"pinned":false}"#
+    let json = "{\"casks\":[$row]}"
+    let expected = BrewTarget { name: "a/b/a-c", installed: "1.0.0", target: "2.0.0", cask: true }
+    assert inspect_brew(json, expected) is .Ready
+    assert inspect_brew(json.replace("2.0.0", "3.0.0"), expected) is .Unavailable
+    assert inspect_brew(json.replace("false", "true"), expected) is .Pinned
+    for bad in ["", "{", r#"{"casks":[{}]}"#, "{\"casks\":[$row,$row]}", json.replace("false", "0"),
+        json.replace("a/b/a-c","a/b/c"), json.replace("1.0.0","2.0.0"), json.replace("pinned","missing")] {
+        assert inspect_brew(bad, expected) is .InspectionFailed
+    }
+}
+
+test "only qualified Homebrew identities reach the macOS provider" {
+    let name = "cyriltovena/tap/leech"
+    assert cask_name(name, "1.0.0") == "cyriltovena/tap/cyriltovena-leech"
+    for invalid in ["", "tap/only", "x/y/z/a", "a//b", "--option/tap/x", "a/tap/--x", "a/b/..", "a/b/b c"] {
+        assert cask_name(invalid, "1.0.0").is_empty()
+    }
+    for invalid in ["", "../..", "1.0", "1..0", "1.0.0-rc", "1.0.0/../x"] {
+        assert cask_name(name, invalid).is_empty()
+    }
+    let config = Config { repo: "owner/repo", current: "v1.0.0", formula: name.clone() }
+    let native: NativeConfig = std.json.decode(encode_config(config))?
+    assert native.current == "1.0.0" && native.formula == name && native.cask == "cyriltovena/tap/cyriltovena-leech"
+}

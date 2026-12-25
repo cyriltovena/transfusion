@@ -1,0 +1,41 @@
+namespace transfusion
+
+@repr(C)
+@derive(Copy)
+priv struct Headers {
+    now: u64 = 0
+    seconds: u64 = 0
+    deadline: u64 = 0
+    reset: u64 = 0
+    has_retry: bool = false
+    has_remaining: bool = false
+    exhausted: bool = false
+}
+
+priv fn rate_limited(http: u64, h: Headers) -> bool {
+    http == 429 || (http == 403 && (h.exhausted || h.has_retry))
+}
+
+// Delay at receipt. Never shorten an excessive server minimum or fall back
+// to the reset timestamp when the server sent a malformed Retry-After.
+priv fn retry_delay(h: Headers) -> u64 {
+    if !h.has_retry && h.has_remaining && !h.exhausted { return 0 }
+    let deadline = if h.has_retry { h.deadline } else { h.reset }
+    let delay = if deadline > h.now { deadline - h.now } else { h.seconds }
+    if delay > 86400 { return 0 }
+    delay
+}
+
+test "classifies rate limits and uses the server clock values only at receipt" {
+    let h = Headers { now: 100, reset: 400, has_remaining: true, exhausted: true }
+    assert rate_limited(403, h) && retry_delay(h) == 300
+    assert rate_limited(429, Headers {}) && !rate_limited(403, Headers {})
+    assert !rate_limited(503, h) && !rate_limited(404, h)
+    assert retry_delay(Headers { now: 100, reset: 90 }) == 0
+    assert retry_delay(Headers { now: 100, reset: 400, has_remaining: true }) == 0
+    assert retry_delay(Headers { now: 100, reset: 400, has_retry: true }) == 0
+    let date = Headers { now: 100, reset: 400, has_retry: true, deadline: 160 }
+    assert rate_limited(403, date) && retry_delay(date) == 60
+    assert retry_delay(Headers { now: 100, has_retry: true, deadline: 90 }) == 0
+    assert retry_delay(Headers { now: 100, reset: 86501 }) == 0
+}

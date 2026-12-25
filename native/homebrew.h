@@ -3,18 +3,13 @@
 #import <sys/stat.h>
 
 typedef NS_ENUM(uint64_t, TFSource) {
-    TFUnknown, TFUnavailable, TFPinned, TFReady, TFDirect, TFInspectionFailed
+    TFUnknown, TFUnavailable, TFPinned, TFReady, TFDirect, TFInspectionFailed, TFNeedsInfo
 };
 
 static NSString *canonical(NSString *path) {
     char resolved[PATH_MAX];
     if (!path || !realpath(path.fileSystemRepresentation, resolved)) return nil;
     return [NSString stringWithUTF8String:resolved];
-}
-
-static BOOL matches(NSString *s, NSString *pattern) {
-    return [s isKindOfClass:NSString.class] &&
-        [s rangeOfString:pattern options:NSRegularExpressionSearch].length == s.length && s.length > 0;
 }
 
 static NSDictionary *dictionary(id value) {
@@ -28,6 +23,7 @@ static NSDictionary *json(NSData *data) {
 @interface TFKeg : NSObject
 @property(copy) NSString *prefix, *formula, *version, *relative, *bundleID;
 @property(copy) NSString *caskExecutable;
+@property(copy) NSData *info;
 - (NSString *)target:(NSString *)version;
 - (TFSource)probe:(NSString *)next;
 - (NSString *)upgrade:(NSString *)next __attribute__((objc_direct));
@@ -134,21 +130,12 @@ static NSDictionary *json(NSData *data) {
     if (!next.length) return TFUnavailable;
     BOOL cask = self.caskExecutable != nil;
     NSArray *args = @[@"info", @"--json=v2", cask ? @"--cask" : @"--formula", self.formula];
-    NSArray *rows = json([self brew:args])[cask ? @"casks" : @"formulae"];
-    if (![rows isKindOfClass:NSArray.class] || rows.count != 1) return TFInspectionFailed;
-    NSDictionary *row = dictionary(rows.firstObject);
-    NSString *latest = cask ? row[@"version"] : dictionary(row[@"versions"])[@"stable"];
-    if (![row[cask ? @"full_token" : @"full_name"] isEqual:self.formula] ||
-        ![row[cask ? @"installed" : @"linked_keg"] isEqual:self.version]) return TFInspectionFailed;
-    if (row[@"pinned"] == (__bridge id)kCFBooleanTrue) return TFPinned;
-    if (row[@"pinned"] != (__bridge id)kCFBooleanFalse ||
-        (row[@"outdated"] != (__bridge id)kCFBooleanTrue && row[@"outdated"] != (__bridge id)kCFBooleanFalse) ||
-        ![latest isKindOfClass:NSString.class] || !latest.length) return TFInspectionFailed;
-    return [row[@"outdated"] boolValue] && [latest isEqual:next] ? TFReady : TFUnavailable;
+    self.info = [self brew:args];
+    return self.info.length && self.info.length <= 2 * 1024 * 1024 ? TFNeedsInfo : TFInspectionFailed;
 }
 
 - (NSString *)upgrade:(NSString *)next {
-    if ([self probe:next] != TFReady || [self pinned] || ![self target:self.version]) return nil;
+    if ([self pinned] || ![self target:self.version]) return nil;
     if (![self brew:@[@"upgrade", self.caskExecutable ? @"--cask" : @"--formula", self.formula]]) return nil;
     return [self target:next];
 }
@@ -156,17 +143,14 @@ static NSDictionary *json(NSData *data) {
 
 static TFKeg *detectKeg(NSDictionary *config, NSString *exe, NSArray<NSString *> *prefixes) {
     NSString *formula = config[@"formula"];
-    if (!matches(formula, @"[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-]*/[a-z0-9][a-z0-9-]*")) return nil;
+    if (!formula.length) return nil;
     NSString *name = formula.lastPathComponent;
     NSString *version = config[@"current"];
-    if ([version hasPrefix:@"v"]) version = [version substringFromIndex:1];
-    if (!matches(version, @"[0-9]+\\.[0-9]+\\.[0-9]+")) return nil;
     if (exe.length && [config[@"bundle_id"] length] && [exe containsString:@".app/Contents/MacOS/"]) {
-        NSString *owner = formula.pathComponents.firstObject;
         for (NSString *prefix in prefixes) {
             TFKeg *cask = [TFKeg new];
             cask.prefix = prefix;
-            cask.formula = [formula.stringByDeletingLastPathComponent stringByAppendingFormat:@"/%@-%@", owner, name];
+            cask.formula = config[@"cask"];
             cask.version = version;
             cask.bundleID = config[@"bundle_id"];
             cask.caskExecutable = exe;

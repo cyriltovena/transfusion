@@ -1,13 +1,13 @@
 # Transfusion
 
 A shared updater for [Blood](https://blood-lang.org/) apps. MIT. Preview
-`v0.1.0-alpha.7`, tested with Blood 0.0.23. The host owns the changelog,
+`v0.1.0-alpha.8`, tested with Blood 0.0.23. The host owns the changelog,
 the automatic update preference and the decision to quit.
 
 ## Install or upgrade
 
 ```sh
-blood pkg add github:cyriltovena/transfusion@v0.1.0-alpha.7 --allow-ffi
+blood pkg add github:cyriltovena/transfusion@v0.1.0-alpha.8 --allow-ffi
 ```
 
 For an existing dependency, change its Git tag and add `allow_ffi: true` on
@@ -89,6 +89,12 @@ same session slot. They skip the network and provider probes. Use status
 
 ## App integration with installation support
 
+**Migration from alpha.7**. Update the tag and lock as described above.
+The public API, copyable handles and FFI grant stay the same. Continue to
+poll during both `.Checking` and `.Installing`. A worker runs Homebrew
+inspection. The next poll applies the Blood eligibility rules, including
+a fresh inspection before an upgrade. No host callback grant is required.
+
 **Migration from alpha.6**. Replace the boolean `restart` branch with a
 match on [the restart decision](#restart-and-final-quit). Add
 `.Homebrew(.InspectionFailed)` to exhaustive installation matches. Both
@@ -129,8 +135,12 @@ let snapshot = updates.poll(transfusion.Policy { automatic: opted_in, busy: busy
 ```
 
 See the [callback test](tests/callbacks.txt) and [block test](tests/block.txt).
-Use the **running** version and trusted constants. For Leech, use the binary's
-formula and omit the bundle ID. For Bloodshot, use its formula and bundle ID.
+Use the **running** version and trusted constants. For both the Leech binary
+and the Leech app bundle, set `formula: "cyriltovena/tap/leech"` and
+`bundle_id: "com.github.cyriltovena.leech"`. Transfusion needs the bundle ID
+to identify the app cask and ignores it for the formula's `bin/leech`.
+
+For Bloodshot, use its formula and bundle ID.
 Omit both fields for GitHub metadata only. Use `probe_formula: false` for
 local receipt and pin checks without any brew process. The default is true.
 Leave `install_ui` false for no UI. True shows only native install progress.
@@ -244,6 +254,13 @@ let updates = transfusion.Updater.fixture(config, transfusion.Fixture {
 
 ## Provider boundaries
 
+Blood validates repository and package names, selects the cask token,
+interprets HTTP results, compares versions and evaluates Homebrew JSON.
+It applies consent, cancellation, install and restart policy and defines
+the offline fixture outcomes. Objective-C holds shared session data across
+callbacks and handles URLSession, native files and processes, code signing,
+AppKit and Sparkle. All provider commands run off the main thread.
+
 The macOS client uses ephemeral native HTTPS for public GitHub releases.
 It refuses redirects, mismatched URLs, non-200 responses, invalid UTF-8
 and bodies over 1 MiB. Request and resource timeouts are 15 and 30 seconds.
@@ -261,8 +278,8 @@ remaining quota. Missing, malformed, past or excessive values give `.None`.
 No retry is scheduled. See [GitHub rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)
 and [HTTP Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3).
 
-- **Homebrew inspection**. A failed command, invalid reply or mismatched
-  identity returns `.Homebrew(.InspectionFailed)`. Keep the release link.
+- **Homebrew inspection**. A failed command, invalid reply, reply over
+  2 MiB or mismatched identity returns `.Homebrew(.InspectionFailed)`. Keep the release link.
   Use wording such as “Could not check Homebrew.” The library discards
   stderr and never changes tap trust. A valid probe without a matching
   update, or a skipped probe, returns `.Homebrew(.Unavailable)`. Both
@@ -284,7 +301,7 @@ and [HTTP Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.
   Set `formula: "owner/tap/name"` and the app's `bundle_id`. The library
   checks for the corresponding `owner/tap/owner-name` cask in the standard
   Intel and Apple silicon prefixes. Its receipt, staged link, running app,
-  identifier and version must agree. The native installer checks the pin,
+  identifier and version must agree. Transfusion checks the pin,
   installed version, available version and full token before invoking
   `brew upgrade --cask owner/tap/owner-name`. It rechecks the replacement
   at the same path before restart. A manual copy does not match the link.
