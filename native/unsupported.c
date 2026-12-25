@@ -1,0 +1,17 @@
+// Cross-platform hosts can use the same event loop without a macOS SDK.
+#include <stdint.h>
+#include <stdbool.h>
+#include <stddef.h>
+
+bool tf_due(void) { return false; }
+uint64_t tf_start(const uint8_t *p, size_t n, bool automatic) { return 0; }
+uint64_t tf_state(uint64_t id) { return 19; }
+uint64_t tf_source(uint64_t id) { return 0; }
+uint64_t tf_http(uint64_t id) { return 0; }
+uint64_t tf_progress(uint64_t id) { return 101; }
+uint64_t tf_size(uint64_t id) { return 0; }
+bool tf_read(uint64_t id, uint8_t *out, size_t size) { return false; }
+void tf_resolve(uint64_t id, const uint8_t *p, size_t n, bool valid) {}
+bool tf_install(uint64_t id) { return false; }
+bool tf_restart(uint64_t id) { return false; }
+bool tf_cancel(uint64_t id) { return false; }

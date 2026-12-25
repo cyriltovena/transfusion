@@ -1,0 +1,35 @@
+namespace sample
+
+// A stand-in for the host's AppKit event loop.
+priv extern service Loop {
+    fn step() = "fixture_step"
+}
+
+pub fn main() {
+    provide { Loop, transfusion.Native } {
+        let u = transfusion.Updater.new(transfusion.Config {
+            repo: "cyriltovena/leech", current: "0.0.1",
+            formula: "cyriltovena/tap/leech", probe_formula: false
+        })
+        let policy = transfusion.Policy {}
+        let started = u.poll(transfusion.Policy { automatic: true })
+        assert started.status is .Checking
+        assert u.cancel()
+        assert u.poll(transfusion.Policy { automatic: true }).status is .Cancelled
+        assert u.poll(policy).status is .Cancelled
+        assert u.check()
+        assert !u.check()
+        for _i in 0..1600 {
+            Loop.step()
+            let snapshot = u.poll(policy)
+            if snapshot.status is .Checking { continue }
+            assert snapshot.status is .Available
+            assert snapshot.http_status == 200
+            assert snapshot.release is .Some(r) && r.available && r.tag.starts_with("v")
+            assert snapshot.installation is .Unknown && snapshot.action is .ShowRelease
+            assert !u.install(false) && !u.restart(false)
+            return
+        }
+        assert false
+    }
+}

@@ -1,0 +1,20 @@
+namespace sample
+
+pub fn main() {
+    provide { transfusion.Native } {
+        let u = transfusion.Updater.new(transfusion.Config {
+            repo: "owner/../bad", current: "1.0.0"
+        })
+        let policy = transfusion.Policy { busy: false }
+        let initial = u.poll(policy)
+        if std.os.target() == .MacOs {
+            assert initial.status is .Idle
+            assert u.check()
+            assert u.poll(policy).status is .Failed(.Configuration)
+        } else {
+            assert initial.status is .Failed(.Unsupported)
+        }
+        assert !u.install(false) && !u.restart(false)
+        assert transfusion.release_url("owner/repo", "v2.0.0") is .Some(_)
+    }
+}

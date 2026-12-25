@@ -1,0 +1,34 @@
+#!/bin/sh
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cd "$tmp"
+blood new sample
+cd sample
+rm -f main.blood src/main.blood
+cp "$root/tests/consumer.txt" main.blood
+if [ "$#" -eq 0 ]; then set -- github:cyriltovena/transfusion@v0.1.0-alpha.2; fi
+blood pkg add "$@" --allow-ffi
+cat package.blood
+blood check
+blood run
+if [ "$(uname -s)" != Darwin ]; then exit 0; fi
+blood build --lto full --target x86_64-apple-darwin -o "$tmp/intel"
+file "$tmp/intel"
+if [ -n "${TF_LIVE:-}" ]; then
+    cp "$root/tests/live.txt" main.blood
+    cat > loop.m <<'OBJC'
+#import <Foundation/Foundation.h>
+void fixture_step(void) {
+    @autoreleasepool {
+        [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    }
+}
+OBJC
+    sed -i '' '/^Package {/a\
+    ffi: Ffi { symbols: ["fixture_step"], macos: Link { c_sources: ["loop.m"], frameworks: ["Foundation"] } }
+' package.blood
+    blood run
+    echo "Live consumer passed"
+fi

@@ -1,5 +1,15 @@
 Package {
     name: "transfusion"
-    version: "0.1.0-alpha.1"
+    version: "0.1.0-alpha.2"
+    ffi: Ffi {
+        symbols: ["tf_*"]
+        macos: Link {
+            c_sources: ["native/updater.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["Foundation", "AppKit", "Security"]
+        }
+        linux: Link { c_sources: ["native/unsupported.c"] }
+        windows: Link { c_sources: ["native/unsupported.c"] }
+    }
     deps: [Dep { name: "semver", source: .Blood }]
 }

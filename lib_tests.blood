@@ -33,3 +33,44 @@ test "never replaces a Homebrew installation directly" {
     assert action(.Direct, false) is .AskSparkle
     assert action(.Unknown, false) is .ShowRelease
 }
+
+test "keeps the exact tag and current notes without trusting links" {
+    let json = r#"{"tag_name":"v0.1.4","body":"$(touch /tmp/no)","draft":false,"prerelease":false,"html_url":"file:///bad"}"#
+    let item = latest("0.1.4", json)?
+    assert item is .Some(r) && !r.available && r.tag == "v0.1.4" && r.notes == r"$(touch /tmp/no)"
+    assert latest("0.1.3", json)? is .Some(r) && r.available
+    assert from_github("0.1.4", json)? is .None
+    assert release_url("owner/repo", "v0.1.4") is .Some(u) && u == "https://github.com/owner/repo/releases/tag/v0.1.4"
+    assert release_url("owner/repo", "0.1.4") is .Some(u) && u.ends_with("/0.1.4")
+    for repo in ["", "owner/..", "host@evil/repo", "a/b/c", "a/b?x", "a/.", "a/%2f"] {
+        assert release_url(repo, "1.0.0") is .None
+    }
+    for tag in ["vbad", "v1.0.0/..", "1.0.0-rc", "1.0.0?x"] {
+        assert release_url("a/b", tag) is .None
+    }
+}
+
+test "the updater defaults to manual checks and blocks unsolicited installs" {
+    provide { Native } {
+        let u = Updater.new(Config { repo: "owner/repo", current: "1.0.0" })
+        let snapshot = u.poll(Policy {})
+        assert snapshot.release is .None
+        assert snapshot.installation is .Unknown
+        assert snapshot.progress is .None
+        assert !u.install(false) && !u.restart(false)
+        assert !u.install(true) && !u.restart(true)
+        if std.os.target() == .MacOs {
+            assert snapshot.status is .Idle
+        } else {
+            assert snapshot.status is .Failed(.Unsupported)
+        }
+    }
+}
+
+test "rejects malformed data and unknown provider values" {
+    assert decode_response("1.0.0", [255]) is .None
+    assert decode_response("1.0.0", "{}") is .None
+    assert status(12) is .Failed(.RateLimit)
+    assert status(99) is .Failed(.Unsupported)
+    assert installation(99) is .Unknown
+}

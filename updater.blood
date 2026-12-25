@@ -1,0 +1,174 @@
+namespace transfusion
+
+/// One updater per process. Call it on the main thread.
+@derive(std.Json)
+pub struct Config {
+    pub repo: str
+    pub current: str
+    pub formula: str = ""
+    pub bundle_id: str = ""
+    pub probe_formula: bool = true
+    pub install_ui: bool = false
+}
+
+@derive(Copy)
+pub enum Error {
+    Configuration, Network, RateLimit, Http, Response, Provider, Upgrade, Signature, Relaunch, Unsupported
+}
+
+@derive(Copy)
+pub enum Status {
+    Idle, Checking, Cancelled, Current, Available, Installing, RestartRequired, Restarting, Failed(Error)
+}
+
+pub struct Snapshot {
+    pub status: Status
+    pub release: Option<Release>
+    pub installation: Installation
+    pub action: Action
+    /// Percent of the current phase. None means indeterminate.
+    pub progress: Option<u64>
+    pub http_status: u64
+}
+
+pub extern service Native {
+    priv fn due() -> bool = "tf_due"
+    priv fn start(config: [u8], automatic: bool) -> u64 = "tf_start"
+    priv fn cancel(id: u64) -> bool = "tf_cancel"
+    priv fn state(id: u64) -> u64 = "tf_state"
+    priv fn source(id: u64) -> u64 = "tf_source"
+    priv fn progress(id: u64) -> u64 = "tf_progress"
+    priv fn http(id: u64) -> u64 = "tf_http"
+    priv fn size(id: u64) -> u64 = "tf_size"
+    priv fn read(id: u64, mut out: [u8]) -> bool = "tf_read"
+    priv fn resolve(id: u64, target: [u8], valid: bool) = "tf_resolve"
+    priv fn install(id: u64) -> bool = "tf_install"
+    priv fn restart(id: u64) -> bool = "tf_restart"
+}
+
+pub struct Updater {
+    priv config: Config
+    priv session: u64 = 0
+    priv release: Option<Release> = .None
+    priv automatic: bool = false
+}
+
+pub fn Updater.new(config: Config) -> Updater { Updater { config: config.clone() } }
+
+priv fn Updater.begin(mut u: Updater, automatic: bool) -> bool needs { Native } {
+    if std.os.target() != .MacOs { return false }
+    let id = Native.start(std.json.encode(u.config), automatic)
+    if id == 0 { return false }
+    u.session = id
+    u.release = .None
+    u.automatic = automatic
+    true
+}
+
+pub fn Updater.check(mut u: Updater) -> bool needs { Native } {
+    u.begin(false)
+}
+
+/// Cancel a pending check. An install cannot be interrupted.
+pub fn Updater.cancel(mut u: Updater) -> bool needs { Native } {
+    if !Native.cancel(u.session) { return false }
+    u.release = .None
+    true
+}
+
+priv fn decode_response(current: str, data: [u8]) -> Option<Option<Release>> {
+    let text = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => return .None }
+    let decoded: Option<Option<Release>> = try latest(current, text)
+    decoded
+}
+
+priv fn Updater.receive(mut u: Updater) needs { Native } {
+    let id = u.session
+    let size = Native.size(id)
+    let data = Vec.filled<u8>(size, 0)
+    if Native.read(id, mut data.items.slice_mut(0, size)) {
+        if decode_response(u.config.current, data) is .Some(item) {
+            u.release = item
+            if u.release is .Some(r) && r.available {
+                Native.resolve(id, r.version, true)
+            } else {
+                Native.resolve(id, "", true)
+            }
+            return
+        }
+    }
+    Native.resolve(id, "", false)
+}
+
+priv fn status(code: u64) -> Status {
+    match code {
+        0 => .Idle
+        1 => .Checking
+        2 => .Current
+        3 => .Available
+        4 => .Installing
+        5 => .RestartRequired
+        6 => .Restarting
+        8 => .Cancelled
+        10 => .Failed(.Configuration)
+        11 => .Failed(.Network)
+        12 => .Failed(.RateLimit)
+        13 => .Failed(.Http)
+        14 => .Failed(.Response)
+        15 => .Failed(.Provider)
+        16 => .Failed(.Upgrade)
+        17 => .Failed(.Signature)
+        18 => .Failed(.Relaunch)
+        _ => .Failed(.Unsupported)
+    }
+}
+
+priv fn installation(code: u64) -> Installation {
+    match code {
+        1 => .Homebrew(.Unavailable)
+        2 => .Homebrew(.Pinned)
+        3 => .Homebrew(.Ready)
+        4 => .Direct
+        _ => .Unknown
+    }
+}
+
+@derive(Copy)
+pub struct Policy {
+    pub automatic: bool = false
+    pub busy: bool = true
+}
+
+/// Poll from the host event loop. Automatic checks and installs require explicit consent.
+/// Restart always needs a separate host decision.
+pub fn Updater.poll(mut u: Updater, policy: Policy) -> Snapshot needs { Native } {
+    let busy = policy.busy
+    if policy.automatic && Native.due() {
+        let _ = u.begin(true)
+    }
+    if !policy.automatic { u.automatic = false }
+    let id = u.session
+    if Native.state(id) == 7 { u.receive() }
+    let source = installation(Native.source(id))
+    let state = status(Native.state(id))
+    let offer = if state is .Available { action(source, busy) } else { Action.ShowRelease }
+    if u.automatic && (offer is .UpgradeFormula || offer is .AskSparkle) {
+        let _ = u.install(busy)
+    }
+    let percent = Native.progress(id)
+    let progress: Option<u64> = if percent <= 100 { .Some(percent) } else { .None }
+    Snapshot {
+        status: status(Native.state(id)), release: u.release.clone(), installation: source,
+        action: if Native.state(id) == 3 { offer } else { .ShowRelease },
+        progress, http_status: Native.http(id)
+    }
+}
+
+pub fn Updater.install(u: Updater, busy: bool) -> bool needs { Native } {
+    !busy && Native.install(u.session)
+}
+
+/// True means the host must now exit cleanly for Homebrew. Sparkle manages its own quit.
+pub fn Updater.restart(u: Updater, busy: bool) -> bool needs { Native } {
+    !busy && Native.restart(u.session)
+}
