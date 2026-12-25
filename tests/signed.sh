@@ -28,25 +28,56 @@ PLIST
 cat > "$tmp/fixture.m" <<'OBJC'
 #import "updater.m"
 #import <assert.h>
+#import <Sparkle/Sparkle.h>
+@interface InvalidItem : NSObject
+@end
+@implementation InvalidItem
+- (NSInteger)signingValidationStatus { return SPUAppcastSigningValidationStatusFailed; }
+@end
+static void checkDriver(id instance) {
+    id<TFUpdateDriver, SPUUserDriver, SPUUpdaterDelegate> d = instance;
+    __block TFState phase = TFIdle;
+    __block uint64_t percent = 0;
+    d.report = ^(TFState state, uint64_t progress) { phase = state; percent = progress; };
+    [d showDownloadDidReceiveExpectedContentLength:500];
+    [d showDownloadDidReceiveDataOfLength:125];
+    assert(phase == TFInstalling && percent == 25);
+    __block NSInteger choice = -1;
+    id item = [InvalidItem new];
+    [d showUpdateFoundWithAppcastItem:item state:item reply:^(SPUUserUpdateChoice c) { choice = c; }];
+    assert(phase == TFSignature && choice == SPUUserUpdateChoiceDismiss);
+    choice = -1;
+    [d showReadyToInstallAndRelaunch:^(SPUUserUpdateChoice c) { choice = c; }];
+    assert(phase == TFRestartRequired && choice == -1 && ![d updaterShouldRelaunchApplication:item]);
+    [d approve];
+    assert(choice == SPUUserUpdateChoiceInstall && [d updaterShouldRelaunchApplication:item]);
+}
 int main(void) {
     @autoreleasepool {
         NSBundle *app = NSBundle.mainBundle;
         assert(safeFeed(app.infoDictionary) && signedBundle(app.bundlePath));
-        assert(!directFramework(@{@"current":@"1.2.3", @"bundle_id":app.bundleIdentifier}, runningExecutable()));
-        NSBundle *sdk = [NSBundle bundleWithPath:[app.privateFrameworksPath stringByAppendingPathComponent:@"Sparkle.framework"]];
-        assert([sdk loadAndReturnError:nil]);
-        Class cls = [sdk classNamed:@"SPUUpdater"];
-        assert(cls && [[NSBundle bundleForClass:cls].bundlePath isEqual:sdk.bundlePath]);
-        TFDriver *driver = [TFDriver new];
-        SPUUpdater *updater = [[cls alloc] initWithHostBundle:app applicationBundle:app userDriver:driver delegate:driver];
-        assert(updater && [updater startUpdater:nil] && updater.canCheckForUpdates);
+        assert(!directInstaller(@{@"current":@"1.2.3", @"bundle_id":app.bundleIdentifier}, runningExecutable()));
+        NSBundle *plugin = embeddedInstaller(app);
+        if (getenv("EXPECT_MISSING_DRIVER")) {
+            assert(!plugin);
+            return 0;
+        }
+        assert(plugin && !plugin.loaded);
+        id<TFUpdateDriver> driver = loadDriver(plugin);
+        assert(driver && [driver prepare] && !driver.sessionInProgress && !driver.readyToRestart);
+        checkDriver(driver);
     }
 }
 OBJC
-clang -Inative -fobjc-arc -arch arm64 -arch x86_64 -mmacosx-version-min=15.0 -framework Foundation -framework AppKit -framework Security "$tmp/fixture.m" -o "$app/Contents/MacOS/Fixture"
+clang -Inative -F"$sdk" -fno-autolink -fobjc-arc -arch arm64 -arch x86_64 -mmacosx-version-min=15.0 -framework Foundation -framework AppKit -framework Security "$tmp/fixture.m" -o "$app/Contents/MacOS/Fixture"
 python3 scripts/sparkle.py stage "$sdk" owner/sample "$app" "$tmp/direct" --public-key "$public"
 test ! -e "$app/Contents/Frameworks"
+test ! -e "$app/Contents/PlugIns"
 direct="$tmp/direct/Fixture.app"
+mv "$direct/Contents/PlugIns/Transfusion.bundle" "$tmp/Transfusion.bundle"
+codesign --force --sign - "$direct"
+EXPECT_MISSING_DRIVER=1 "$direct/Contents/MacOS/Fixture"
+mv "$tmp/Transfusion.bundle" "$direct/Contents/PlugIns/"
 codesign --force --sign - "$direct"
 "$direct/Contents/MacOS/Fixture"
 if python3 scripts/sparkle.py release "$sdk" owner/sample "$direct" "$tmp/rejected" --key "$tmp/wrong" 2>"$tmp/error"; then exit 1; fi
@@ -58,6 +89,7 @@ grep -q 'sparkle:bundleIdentifier>org.example.transfusion.fixture' "$feed"
 grep -q 'releases/download/v1.2.3/sample-1.2.3-direct-universal.zip' "$feed"
 ditto -x -k "$tmp/out/"*.zip "$tmp/unpacked"
 codesign --verify --deep --strict "$tmp/unpacked/Fixture.app"
+"$tmp/unpacked/Fixture.app/Contents/MacOS/Fixture"
 test -L "$tmp/unpacked/Fixture.app/Contents/Frameworks/Sparkle.framework/Versions/Current"
 sed -i '' 's/owner\/sample/owner\/forged/' "$feed"
 if "$sdk/bin/sign_update" --ed-key-file "$tmp/key" --verify "$feed" >"$tmp/tamper" 2>&1; then exit 1; fi

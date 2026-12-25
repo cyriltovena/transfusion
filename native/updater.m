@@ -2,14 +2,7 @@
 #import <libproc.h>
 #import <stdbool.h>
 #import "homebrew.h"
-
-// Wire values match status() in updater.blood. All public calls and state
-// transitions run on the main thread. Each worker returns to its own session.
-typedef NS_ENUM(uint64_t, TFState) {
-    TFIdle, TFChecking, TFCurrent, TFAvailable, TFInstalling, TFRestartRequired,
-    TFRestarting, TFResponse, TFCancelled, TFConfiguration = 10, TFNetwork, TFRateLimit,
-    TFHttp, TFBadResponse, TFProvider, TFUpgrade, TFSignature, TFRelaunch, TFUnsupported
-};
+#import "driver.h"
 #import "sparkle.h"
 
 static NSString *runningExecutable(void) {
@@ -29,10 +22,13 @@ static TFState responseState(NSHTTPURLResponse *http, NSURL *expected) {
     return TFHttp;
 }
 
+typedef NSBundle *(*TFDirectProbe)(NSDictionary *, NSString *);
+
 @interface TFSession : NSObject <NSURLSessionDataDelegate>
 @property uint64_t token, http, percent;
 @property TFState state;
 @property TFSource source;
+@property TFDirectProbe directProbe;
 @property(copy) NSDictionary *config;
 @property(weak) NSURLSessionDataTask *request;
 @property(strong) NSMutableData *data;
@@ -45,11 +41,13 @@ static TFState responseState(NSHTTPURLResponse *http, NSURL *expected) {
 @end
 
 static TFSession *current;
-static TFDriver *driver;
+static id<TFUpdateDriver> driver;
 static double nextCheck;
 
 @implementation TFSession
-- (void)transition:(TFState)state percent:(uint64_t)percent {
+// Direct methods stay out of the Objective-C method list, so the linker can
+// discard install, transition and upgrade together when tf_install is unused.
+- (void)transition:(TFState)state percent:(uint64_t)percent __attribute__((objc_direct)) {
     self.state = state;
     self.percent = percent;
     if (state != TFInstalling) {
@@ -131,7 +129,7 @@ static double nextCheck;
         TFKeg *keg = detectKeg(self.config, exe, @[@"/opt/homebrew", @"/usr/local"]);
         NSString *target = [self.config[@"probe_formula"] boolValue] ? self.next : nil;
         TFSource source = keg ? [keg probe:target] :
-            (directFramework(self.config, exe) ? TFDirect : TFUnknown);
+            (self.directProbe(self.config, exe) ? TFDirect : TFUnknown);
         dispatch_async(dispatch_get_main_queue(), ^{
             if (self.state != TFChecking) return;
             self.keg = keg;
@@ -141,7 +139,7 @@ static double nextCheck;
     });
 }
 
-- (void)install {
+- (void)install __attribute__((objc_direct)) {
     [self transition:TFInstalling percent:101];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         if (self.keg) {
@@ -151,14 +149,14 @@ static double nextCheck;
                 [self transition:path ? TFRestartRequired : TFUpgrade percent:path ? 100 : 101];
             });
         } else {
-            NSBundle *sdk = directFramework(self.config, runningExecutable());
+            NSBundle *plugin = directInstaller(self.config, runningExecutable());
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (!driver) driver = [TFDriver new];
+                if (!driver && plugin) driver = loadDriver(plugin);
                 __weak TFSession *weak = self;
                 driver.report = ^(TFState state, uint64_t percent) {
                     if (weak.state < TFConfiguration) [weak transition:state percent:percent];
                 };
-                if (!sdk || ![driver start:sdk version:self.next]) [self transition:TFProvider percent:101];
+                if (!plugin || ![driver startVersion:self.next]) [self transition:TFProvider percent:101];
             });
         }
     });
@@ -174,7 +172,7 @@ bool tf_due(void) {
 }
 static TFSession *begin(const uint8_t *bytes, size_t count) {
     if (!NSThread.isMainThread || current.state == TFChecking || current.state == TFResponse ||
-        (current.state >= TFInstalling && current.state <= TFRestarting) || driver.updater.sessionInProgress) return nil;
+        (current.state >= TFInstalling && current.state <= TFRestarting) || driver.sessionInProgress) return nil;
     TFSession *s = [TFSession new];
     s.token = current.token + 1;
     s.percent = 101;
@@ -183,15 +181,24 @@ static TFSession *begin(const uint8_t *bytes, size_t count) {
     return s;
 }
 
-uint64_t tf_start(const uint8_t *bytes, size_t count, bool automatic) {
+static uint64_t startCheck(const uint8_t *bytes, size_t count, bool automatic, TFDirectProbe probe) {
     @autoreleasepool {
         if (automatic && !tf_due()) return 0;
         TFSession *s = begin(bytes, count);
         if (!s) return 0;
         nextCheck = NSProcessInfo.processInfo.systemUptime + 86400;
+        s.directProbe = probe;
         [s fetch];
         return s.token;
     }
+}
+
+// Keep the full installer probe unreachable from Session-only executables.
+uint64_t tf_check(const uint8_t *bytes, size_t count) {
+    return startCheck(bytes, count, false, directApp);
+}
+uint64_t tf_start(const uint8_t *bytes, size_t count, bool automatic) {
+    return startCheck(bytes, count, automatic, directInstaller);
 }
 
 uint64_t tf_fixture(const uint8_t *bytes, size_t count, uint64_t http, const uint8_t *body, size_t length) {
@@ -267,7 +274,8 @@ void tf_resolve(uint64_t id, const uint8_t *target, size_t size, bool valid,
     }
 }
 bool tf_install(uint64_t id) {
-    if (tf_state(id) != TFAvailable || (current.source != TFReady && current.source != TFDirect)) return false;
+    if (tf_state(id) != TFAvailable || current.directProbe != directInstaller ||
+        (current.source != TFReady && current.source != TFDirect)) return false;
     [current install];
     return true;
 }
@@ -289,7 +297,7 @@ static BOOL waitForExit(NSString *path) {
 bool tf_restart(uint64_t id) {
     if (tf_state(id) != TFRestartRequired) return false;
     current.state = TFRestarting;
-    if (current.source == TFDirect && driver.ready) {
+    if (current.source == TFDirect && driver.readyToRestart) {
         [driver approve];
         return false;
     }

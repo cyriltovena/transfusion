@@ -87,10 +87,13 @@ static void checkKeg(NSString *prefix, NSString *name) {
     assert([fm removeItemAtPath:fail error:nil]);
     current = [TFSession new];
     current.token = 9;
+    current.directProbe = directApp;
     current.keg = keg;
     current.next = @"2.0.0";
     current.source = TFReady;
     current.state = TFAvailable;
+    assert(!tf_install(9) && tf_state(9) == TFAvailable);
+    current.directProbe = directInstaller;
     assert(!tf_install(8) && tf_install(9) && !tf_install(9));
     spin(TFInstalling);
     assert(tf_state(9) == TFRestartRequired && tf_progress(9) == 100);
@@ -104,31 +107,16 @@ static void checkKeg(NSString *prefix, NSString *name) {
     }
 }
 
-static void checkDriver(void) {
-    TFDriver *d = [TFDriver new];
-    __block TFState phase = TFIdle;
-    __block uint64_t percent = 0;
-    d.report = ^(TFState state, uint64_t progress) { phase = state; percent = progress; };
-    [d showDownloadDidReceiveExpectedContentLength:500];
-    [d showDownloadDidReceiveDataOfLength:125];
-    assert(phase == TFInstalling && percent == 25);
-    __block NSInteger choice = -1;
-    [d showUpdateFoundWithAppcastItem:nil state:nil reply:^(SPUUserUpdateChoice c) { choice = c; }];
-    assert(phase == TFSignature && choice == SPUUserUpdateChoiceDismiss);
-    choice = -1;
-    [d showReadyToInstallAndRelaunch:^(SPUUserUpdateChoice c) { choice = c; }];
-    assert(phase == TFRestartRequired && choice == -1 && ![d updaterShouldRelaunchApplication:nil]);
-    [d approve];
-    assert(choice == SPUUserUpdateChoiceInstall && [d updaterShouldRelaunchApplication:nil]);
+static void checkDirect(void) {
     assert(!safeFeed(@{}));
-    assert(!directFramework(@{}, runningExecutable()));
+    assert(!directInstaller(@{}, runningExecutable()));
 }
 
 int main(int argc, char **argv) {
     @autoreleasepool {
         assert(argc == 2);
         checkHTTP();
-        checkDriver();
+        checkDirect();
         if (getenv("TF_LIVE")) checkLive();
         NSString *root = canonical([NSString stringWithUTF8String:argv[1]]);
         for (NSString *name in @[@"pulse", @"bloodshot", @"leech"]) {

@@ -4,6 +4,7 @@
 #include <stddef.h>
 
 bool tf_due(void) { return false; }
+uint64_t tf_check(const uint8_t *p, size_t n) { return 0; }
 uint64_t tf_start(const uint8_t *p, size_t n, bool automatic) { return 0; }
 uint64_t tf_fixture(const uint8_t *p, size_t n, uint64_t http, const uint8_t *body, size_t len) { return 0; }
 uint64_t tf_state(uint64_t id) { return 19; }

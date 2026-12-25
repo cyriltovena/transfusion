@@ -5,7 +5,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 flags=(-fobjc-arc -Wall -Werror -mmacosx-version-min=15.0)
 if [[ -n ${SPARKLE_SDK:-} ]]; then
-    clang "${flags[@]}" -F"$SPARKLE_SDK" -fsyntax-only native/updater.m
+    clang "${flags[@]}" -F"$SPARKLE_SDK" -fsyntax-only native/driver.m
 fi
 clang "${flags[@]}" -arch arm64 -arch x86_64 tests/native.m -framework AppKit -framework Foundation -framework Security -o "$tmp/test"
 for name in pulse bloodshot leech; do

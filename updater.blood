@@ -33,6 +33,7 @@ pub struct Snapshot {
 
 pub extern service Native {
     priv fn due() -> bool = "tf_due"
+    priv fn check(config: [u8]) -> u64 = "tf_check"
     priv fn start(config: [u8], automatic: bool) -> u64 = "tf_start"
     priv fn fixture(config: [u8], http: u64, body: [u8]) -> u64 = "tf_fixture"
     priv fn cancel(id: u64) -> bool = "tf_cancel"
@@ -116,7 +117,7 @@ priv fn handle(token: u64) -> Option<Session> {
 }
 
 pub fn Session.check(config: Config) -> Option<Session> needs { Native } {
-    handle(Native.start(std.json.encode(config), false))
+    handle(Native.check(std.json.encode(config)))
 }
 
 /// Supply a deterministic HTTP result. No network, provider probe, install or restart.

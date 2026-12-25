@@ -35,7 +35,7 @@ static BOOL pinned(NSString *prefix, NSString *name) {
 @property(copy) NSString *prefix, *formula, *version, *relative, *bundleID;
 - (NSString *)target:(NSString *)version;
 - (TFSource)probe:(NSString *)next;
-- (NSString *)upgrade:(NSString *)next;
+- (NSString *)upgrade:(NSString *)next __attribute__((objc_direct));
 @end
 
 @implementation TFKeg

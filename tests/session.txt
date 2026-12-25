@@ -1,0 +1,14 @@
+namespace sample
+
+pub fn main() -> u8 {
+    provide { transfusion.Native } {
+        let config = transfusion.Config {
+            repo: "cyriltovena/pulse", current: "0.1.3",
+            formula: "cyriltovena/tap/pulse", bundle_id: "dev.cyriltovena.pulse",
+            probe_formula: false
+        }
+        let .Some(s) = transfusion.Session.check(config) else { return 1 }
+        let snapshot = s.poll()
+        if snapshot.status is .Checking && s.cancel() { 0 } else { 1 }
+    }
+}

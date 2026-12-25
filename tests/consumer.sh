@@ -13,14 +13,38 @@ Package {
 }
 EOF
 cp "$root/tests/consumer.txt" main.blood
-if [ "$#" -eq 0 ]; then set -- github:cyriltovena/transfusion@v0.1.0-alpha.3; fi
+if [ "$#" -eq 0 ]; then set -- github:cyriltovena/transfusion@v0.1.0-alpha.4; fi
 blood pkg add "$@" --allow-ffi
 cat package.blood
 blood check
 blood run
 if [ "$(uname -s)" != Darwin ]; then exit 0; fi
-blood build --lto full --target x86_64-apple-darwin -o "$tmp/intel"
-file "$tmp/intel"
+# Inspect both release architectures. Require positive markers too, so a
+# stripped symbol table or an empty consumer cannot pass the absence checks.
+for target in macos-arm64 x86_64-apple-darwin; do
+    cp "$root/tests/consumer.txt" main.blood
+    blood build --release --lto full --target "$target" -o "$tmp/full"
+    nm "$tmp/full" > "$tmp/symbols"
+    grep -q ' _tf_install$' "$tmp/symbols"
+    grep -q ' _tf_restart$' "$tmp/symbols"
+    strings -a "$tmp/full" > "$tmp/strings"
+    grep -Fq 'org.sparkle-project.Sparkle' "$tmp/strings"
+    grep -qx 'upgrade' "$tmp/strings"
+
+    cp "$root/tests/session.txt" main.blood
+    blood build --release --lto full --target "$target" -o "$tmp/session"
+    nm "$tmp/session" > "$tmp/symbols"
+    strings -a "$tmp/session" > "$tmp/strings"
+    grep -q ' _tf_check$' "$tmp/symbols"
+    grep -q ' _tf_resolve$' "$tmp/symbols"
+    grep -Fq '/INSTALL_RECEIPT.json' "$tmp/strings"
+    if grep -E 'TFDriver| _tf_(install|restart|start|fixture)$' "$tmp/symbols" ||
+       grep -E '^upgrade:?$|Sparkle[.]framework|org[.]sparkle-project|Transfusion[.]bundle|Installing update|^/bin/sh$' "$tmp/strings"; then
+        echo "Unexpected installer in $target Session consumer" >&2
+        exit 1
+    fi
+    echo "$target release footprint passed"
+done
 cp package.blood base.txt
 cp "$root/tests/callbacks.txt" main.blood
 cp "$root/tests/callbacks.m" callbacks.m

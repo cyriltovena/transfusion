@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage direct apps separately from tap artifacts. Only sign with an explicit key."""
+"""Stage direct apps separately from tap artifacts. Sign the archive and feed with an explicit key."""
 import argparse
 import base64
 from pathlib import Path
@@ -28,6 +28,28 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
+def build_driver(app, sdk):
+    # Blood links native objects directly. Package the Objective-C driver with
+    # Sparkle so its runtime class registration stays out of read-only apps.
+    plugin = app / "Contents/PlugIns/Transfusion.bundle"
+    contents = plugin / "Contents"
+    (contents / "MacOS").mkdir(parents=True)
+    (contents / "Info.plist").write_bytes(plistlib.dumps({
+        "CFBundleIdentifier": "dev.cyriltovena.transfusion.driver",
+        "CFBundleExecutable": "Transfusion",
+        "CFBundlePackageType": "BNDL",
+        "CFBundleVersion": "1",
+        "NSPrincipalClass": "TFDriver",
+    }))
+    source = Path(__file__).resolve().parents[1] / "native/driver.m"
+    run("xcrun", "clang", "-bundle", "-O2", "-fobjc-arc", "-Wall", "-Werror",
+        "-arch", "arm64", "-arch", "x86_64", "-mmacosx-version-min=15.0",
+        "-F", sdk, "-framework", "Sparkle", "-framework", "Foundation",
+        "-Wl,-rpath,@loader_path/../../../../Frameworks",
+        source, "-o", contents / "MacOS/Transfusion")
+    run("codesign", "--force", "--sign", "-", plugin)
+
+
 def stage(args):
     app = args.output / args.app.name
     if len(base64.b64decode(args.public_key, validate=True)) != 32:
@@ -36,6 +58,7 @@ def stage(args):
     run("ditto", args.app, app)
     framework = args.sdk / "Sparkle.framework"
     shutil.copytree(framework, app / "Contents/Frameworks/Sparkle.framework", symlinks=True)
+    build_driver(app, args.sdk)
     (app / "Contents/Resources").mkdir(exist_ok=True)
     shutil.copyfile(args.sdk / "LICENSE", app / "Contents/Resources/Sparkle-LICENSE.txt")
     path = app / "Contents/Info.plist"
@@ -57,7 +80,8 @@ def release(args):
     if sdk["CFBundleShortVersionString"] != "2.11.1":
         raise ValueError("Expected Sparkle 2.11.1")
     run("codesign", "--verify", "--deep", "--strict", "--all-architectures", args.app)
-    for exe in (args.app / "Contents/MacOS" / info["CFBundleExecutable"], framework / "Sparkle"):
+    driver = args.app / "Contents/PlugIns/Transfusion.bundle/Contents/MacOS/Transfusion"
+    for exe in (args.app / "Contents/MacOS" / info["CFBundleExecutable"], framework / "Sparkle", driver):
         for arch in ("arm64", "x86_64"):
             run("lipo", exe, "-verify_arch", arch)
     key = args.key.read_bytes().strip()

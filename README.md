@@ -1,19 +1,22 @@
 # Transfusion
 
 A shared updater for [Blood](https://blood-lang.org/) apps. MIT. Preview
-`v0.1.0-alpha.3`, tested with Blood 0.0.23. The host owns the changelog,
+`v0.1.0-alpha.4`, tested with Blood 0.0.23. The host owns the changelog,
 the automatic update preference and the decision to quit.
 
 ## Install or upgrade
 
 ```sh
-blood pkg add github:cyriltovena/transfusion@v0.1.0-alpha.3 --allow-ffi
+blood pkg add github:cyriltovena/transfusion@v0.1.0-alpha.4 --allow-ffi
 ```
 
 For an existing dependency, change its Git tag and add `allow_ffi: true` on
 the Transfusion `Dep`. Run `blood pkg update transfusion`. Commit both the
 manifest and the lock. The FFI grant allows native code in this dependency.
-No host symbols, callbacks, SDK download or Sparkle link flags are needed.
+Building a consumer needs no host symbols, callbacks, SDK download or
+Sparkle link flags. If you distribute a direct app with installation
+support, also use this tag's staging script and sign the new nested
+plug-in. Read-only and Homebrew builds need no packaging changes.
 A workspace that grants FFI indirectly must grant the path to Transfusion.
 
 The pure API still works. `from_github(current, json)?` returns only newer
@@ -32,6 +35,13 @@ library retains the configuration and release. Keep only the session in
 the native instance variable. No nested run loop, host URL session or
 private bridge symbols are necessary. The existing `Updater` API still
 supports installs and automatic checks.
+
+A release build that uses only `Session` keeps the GitHub client and
+source checks. It drops the upgrade, install UI and relaunch code.
+`.Direct` in a read-only snapshot reports a signed app with matching
+identity, location, version and feed policy. Only `Updater` checks the
+embedded installer and offers installation. Never infer install
+permission from the source alone.
 
 In a main-thread callback, use a valid aligned slot for a `Session`.
 The host owns the slot. Write it only when the check starts.
@@ -156,7 +166,9 @@ the pure API. The package still needs its FFI grant.
   and opens the verified new keg target without replaying old arguments.
 - **Direct apps** must live directly in /Applications or ~/Applications.
   Transfusion checks the running executable, bundle identity, version,
-  code signature, embedded Sparkle 2.11.1 and required signing settings.
+  code signature and required signing settings. Installation also requires
+  embedded Sparkle 2.11.1 and the Transfusion plug-in. A missing plug-in
+  leaves the app in display-only mode.
   The custom Sparkle driver requires a validated signed feed, HTTPS app
   archive and matching display version. It never renders release notes.
   Use an unsandboxed app with the standard AppKit quit flow.
@@ -168,8 +180,8 @@ the pure API. The package still needs its FFI grant.
 
 Keep two artifacts. The [tap verifier](https://github.com/cyriltovena/homebrew-tap/blob/074c04381e1e75f65089c5e1c9810d603fe9a21a/scripts/update.py)
 accepts regular files and directories only. Keep the existing universal
-tarball free of Sparkle. Preserve framework symlinks in a separate direct
-ZIP. Do not flatten the framework or relax the tap check.
+tarball free of Sparkle and the driver plug-in. Preserve framework symlinks
+in a separate direct ZIP. Do not flatten the framework or relax the tap check.
 
 Run from this checkout in a macOS release job. Use a clean staging directory.
 Supply a persistent per-app Sparkle public key. Keep the corresponding
@@ -177,18 +189,23 @@ private key in a protected CI secret file outside the build tree. Never
 commit it. The tools below do not create or change Keychain identities.
 
 ```sh
-scripts/sdk.sh sdk
-python3 scripts/sparkle.py stage sdk owner/sample build/Sample.app direct --public-key "$PUBLIC_KEY"
+export SPARKLE_SDK="$(mktemp -d)/sdk"
+scripts/sdk.sh "$SPARKLE_SDK"
+python3 scripts/sparkle.py stage "$SPARKLE_SDK" owner/sample build/Sample.app direct --public-key "$PUBLIC_KEY"
 # Apply the host's usual nested signing, app signing and notarization here.
-python3 scripts/sparkle.py release sdk owner/sample direct/Sample.app out --key "$KEY_FILE"
+python3 scripts/sparkle.py release "$SPARKLE_SDK" owner/sample direct/Sample.app out --key "$KEY_FILE"
 ```
 
 Stage copies the app, adds the framework and its license, and configures
 [the signed feed and pre-extraction verification](https://sparkle-project.org/documentation/customization/).
-Use increasing numeric CFBundleVersion values and stable X.Y.Z short
-versions. Sign embedded code for the host's hardened runtime. Release
-verifies the universal executable and framework, app signature and key
-match. It signs and verifies the ZIP and the bundle-specific appcast.
+It compiles the universal `Contents/PlugIns/Transfusion.bundle` against
+the SDK using Xcode command line tools. The driver receives an ad hoc
+signature for staging. Sign it with the host's distribution identity
+alongside the framework before signing the outer app. Do not copy this
+plug-in into a release-only build. Use increasing numeric CFBundleVersion
+values and stable X.Y.Z short versions. Release verifies both architectures
+in the executable, driver and framework. It checks the app signature and
+key match, then signs and verifies the ZIP and the bundle-specific appcast.
 Upload both output files unchanged to the same stable GitHub release
 `vX.Y.Z` as the tap tarball, before making it latest. The feed URL is
 `https://github.com/owner/sample/releases/latest/download/appcast.xml`.
@@ -200,17 +217,18 @@ Do not publish test keys or ad hoc fixtures as production updates.
 blood check
 blood test
 blood lint
-export SPARKLE_SDK="$PWD/sdk"
 tests/native.sh
 tests/signed.sh
 tests/consumer.sh
 ```
 
-Use a fresh SDK directory from the step above. The native tests use fake
-prefixes, receipts and brew commands. The signing test uses temporary
-CryptoKit keys and an ad hoc fixture. Consumer tests fetch the published
-tag by default. Set `TF_LIVE=1` for public Leech HTTPS checks in native
-and consumer tests. The Intel consumer uses `blood build --lto full --target
+Keep the SDK outside the Blood package and use the export above.
+The native tests use fake prefixes, receipts and brew commands.
+The signing test uses temporary CryptoKit keys and an ad hoc fixture.
+Consumer tests fetch the published
+tag by default. They use `nm` and `strings` on both release architectures
+to check the read-only and installer builds. Set `TF_LIVE=1` for public
+Leech HTTPS checks in native and consumer tests. The Intel consumer uses `blood build --lto full --target
 x86_64-apple-darwin` to avoid a Blood 0.0.23 LLVM relocation error.
 Test a complete direct update with your real distribution signature,
 notarization and host veto before enabling automatic installs.
