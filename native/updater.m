@@ -33,7 +33,8 @@ typedef NSBundle *(*TFDirectProbe)(NSDictionary *, NSString *);
 @property(weak) NSURLSessionDataTask *request;
 @property(strong) NSMutableData *data;
 @property(copy) NSData *savedRelease;
-@property BOOL fixture;
+@property BOOL automatic;
+@property(nonatomic, copy, direct) void (^simulate)(TFSession *);
 @property(strong) TFKeg *keg;
 @property(copy) NSString *next, *launchPath;
 @property(strong) NSPanel *panel;
@@ -167,12 +168,14 @@ static TFSession *session(uint64_t token) {
     return NSThread.isMainThread && token && token == current.token ? current : nil;
 }
 
-bool tf_due(void) {
-    return NSThread.isMainThread && NSProcessInfo.processInfo.systemUptime >= nextCheck;
+static BOOL occupied(void) {
+    return current.state == TFChecking || current.state == TFResponse ||
+        current.state == TFInstalling || current.state == TFRestartRequired ||
+        (current.state == TFRestarting && !current.simulate) || driver.sessionInProgress;
 }
+
 static TFSession *begin(const uint8_t *bytes, size_t count) {
-    if (!NSThread.isMainThread || current.state == TFChecking || current.state == TFResponse ||
-        (current.state >= TFInstalling && current.state <= TFRestarting) || driver.sessionInProgress) return nil;
+    if (!NSThread.isMainThread || occupied()) return nil;
     TFSession *s = [TFSession new];
     s.token = current.token + 1;
     s.percent = 101;
@@ -181,50 +184,121 @@ static TFSession *begin(const uint8_t *bytes, size_t count) {
     return s;
 }
 
-static uint64_t startCheck(const uint8_t *bytes, size_t count, bool automatic, TFDirectProbe probe) {
+// Keep the full installer probe unreachable from Session-only executables.
+uint64_t tf_check(const uint8_t *bytes, size_t count) {
     @autoreleasepool {
-        if (automatic && !tf_due()) return 0;
         TFSession *s = begin(bytes, count);
         if (!s) return 0;
         nextCheck = NSProcessInfo.processInfo.systemUptime + 86400;
-        s.directProbe = probe;
+        s.directProbe = directApp;
         [s fetch];
         return s.token;
     }
 }
 
-// Keep the full installer probe unreachable from Session-only executables.
-uint64_t tf_check(const uint8_t *bytes, size_t count) {
-    return startCheck(bytes, count, false, directApp);
+uint64_t tf_create(const uint8_t *bytes, size_t count) {
+    @autoreleasepool {
+        TFSession *s = begin(bytes, count);
+        s.directProbe = directInstaller;
+        return s.token;
+    }
 }
-uint64_t tf_start(const uint8_t *bytes, size_t count, bool automatic) {
-    return startCheck(bytes, count, automatic, directInstaller);
+
+static bool startCheck(TFSession *owner, BOOL automatic) {
+    if (!owner || (!owner.simulate && owner.directProbe != directInstaller) || occupied() ||
+        owner.state == TFRestarting) return false;
+    // Keep the handle stable, but isolate late delegate and worker callbacks
+    // on the previous attempt's object, including after cancel + immediate retry.
+    TFSession *s = [TFSession new];
+    s.token = owner.token;
+    s.config = owner.config;
+    s.percent = 101;
+    s.directProbe = owner.directProbe;
+    s.automatic = automatic;
+    s.simulate = owner.simulate;
+    current = s;
+    if (s.simulate) {
+        s.state = TFChecking;
+    } else {
+        nextCheck = NSProcessInfo.processInfo.systemUptime + 86400;
+        [s fetch];
+    }
+    return true;
+}
+
+bool tf_start(uint64_t id) {
+    @autoreleasepool { return startCheck(session(id), NO); }
+}
+
+bool tf_automatic(uint64_t id, bool enabled) {
+    @autoreleasepool {
+        TFSession *s = session(id);
+        if (!s) return false;
+        BOOL due = s.simulate ? s.state == TFIdle : NSProcessInfo.processInfo.systemUptime >= nextCheck;
+        if (enabled && due && startCheck(s, YES)) return true;
+        if (!enabled) s.automatic = NO;
+        if (s.simulate) s.simulate(s);
+        return s.automatic;
+    }
+}
+
+static void respond(TFSession *s, uint64_t http, const uint8_t *body, size_t length) {
+    NSURL *url = [s releaseURL];
+    if (!url) return;
+    if (http == 0) {
+        s.state = TFNetwork;
+    } else if (http < 100 || http > 599 || length > maxBody) {
+        s.state = TFBadResponse;
+    } else {
+        s.http = http;
+        NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:http
+            HTTPVersion:@"HTTP/1.1" headerFields:nil];
+        s.state = responseState(response, url);
+        if (s.state == TFResponse) s.data = [NSMutableData dataWithBytes:body length:length];
+    }
 }
 
 uint64_t tf_fixture(const uint8_t *bytes, size_t count, uint64_t http, const uint8_t *body, size_t length) {
     @autoreleasepool {
         TFSession *s = begin(bytes, count);
-        NSURL *url = [s releaseURL];
-        if (!url) return s.token;
-        s.fixture = YES;
-        if (http == 0) {
-            s.state = TFNetwork;
-        } else if (http < 100 || http > 599 || length > maxBody) {
-            s.state = TFBadResponse;
-        } else {
-            s.http = http;
-            NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:http
-                HTTPVersion:@"HTTP/1.1" headerFields:nil];
-            s.state = responseState(response, url);
-            if (s.state == TFResponse) s.data = [NSMutableData dataWithBytes:body length:length];
-        }
+        respond(s, http, body, length);
         return s.token;
+    }
+}
+
+// Only the explicit fixture constructor links the simulated provider. A fixture
+// has no live probe, keg or driver. Its clock advances only on a host poll.
+uint64_t tf_simulate(const uint8_t *bytes, size_t count, uint64_t http, const uint8_t *body,
+                     size_t length, TFSource source, TFState failure) {
+    @autoreleasepool {
+        TFSession *owner = begin(bytes, count);
+        if (!owner) return 0;
+        NSData *input = length <= maxBody ? [NSData dataWithBytes:body length:length] : nil;
+        owner.simulate = ^(TFSession *s) {
+            if (s.state == TFChecking) {
+                respond(s, http, input.bytes, length);
+                if (s.state == TFResponse) s.source = source;
+            } else if (s.state == TFInstalling) {
+                if (!s.percent) {
+                    s.percent = 50;
+                } else if (failure == TFUpgrade || failure == TFSignature) {
+                    s.state = failure;
+                    s.percent = 101;
+                } else {
+                    s.state = TFRestartRequired;
+                    s.percent = 100;
+                }
+            } else if (s.state == TFRestarting && failure == TFRelaunch) {
+                s.state = TFRelaunch;
+            }
+        };
+        return owner.token;
     }
 }
 
 uint64_t tf_state(uint64_t id) {
     if (!NSThread.isMainThread) return TFUnsupported;
-    if (!id) return TFIdle;
+    if (!id) return TFConfiguration;
     return session(id) ? current.state : TFCancelled;
 }
 bool tf_cancel(uint64_t id) {
@@ -264,7 +338,8 @@ void tf_resolve(uint64_t id, const uint8_t *target, size_t size, bool valid,
         current.data = nil;
         if (!valid) { current.state = TFBadResponse; return; }
         if (length) current.savedRelease = [NSData dataWithBytes:cache length:length];
-        if (current.fixture) {
+        // Offline sessions have no native probe, even on a manual retry.
+        if (!current.directProbe) {
             current.state = size ? TFAvailable : TFCurrent;
             return;
         }
@@ -274,8 +349,14 @@ void tf_resolve(uint64_t id, const uint8_t *target, size_t size, bool valid,
     }
 }
 bool tf_install(uint64_t id) {
-    if (tf_state(id) != TFAvailable || current.directProbe != directInstaller ||
+    if (tf_state(id) != TFAvailable ||
         (current.source != TFReady && current.source != TFDirect)) return false;
+    if (current.simulate) {
+        current.state = TFInstalling;
+        current.percent = 0;
+        return true;
+    }
+    if (current.directProbe != directInstaller) return false;
     [current install];
     return true;
 }
@@ -297,6 +378,10 @@ static BOOL waitForExit(NSString *path) {
 bool tf_restart(uint64_t id) {
     if (tf_state(id) != TFRestartRequired) return false;
     current.state = TFRestarting;
+    if (current.simulate) {
+        current.simulate(current);
+        return current.source == TFReady && current.state == TFRestarting;
+    }
     if (current.source == TFDirect && driver.readyToRestart) {
         [driver approve];
         return false;

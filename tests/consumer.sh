@@ -13,12 +13,18 @@ Package {
 }
 EOF
 cp "$root/tests/consumer.txt" main.blood
-if [ "$#" -eq 0 ]; then set -- github:cyriltovena/transfusion@v0.1.0-alpha.4; fi
+if [ "$#" -eq 0 ]; then set -- github:cyriltovena/transfusion@v0.1.0-alpha.5; fi
 blood pkg add "$@" --allow-ffi
 cat package.blood
 blood check
 blood run
 if [ "$(uname -s)" != Darwin ]; then exit 0; fi
+# Inspect the native source selection without a Linux or Windows linker.
+for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc; do
+    blood build --target "$target" --emit ir -o "$tmp/$target"
+    grep -q '^native-src: .*/unsupported[.]c ' "$tmp/$target/MANIFEST.txt"
+    if grep -q '^native-src: .*/updater[.]m ' "$tmp/$target/MANIFEST.txt"; then exit 1; fi
+done
 # Inspect both release architectures. Require positive markers too, so a
 # stripped symbol table or an empty consumer cannot pass the absence checks.
 for target in macos-arm64 x86_64-apple-darwin; do
@@ -27,6 +33,10 @@ for target in macos-arm64 x86_64-apple-darwin; do
     nm "$tmp/full" > "$tmp/symbols"
     grep -q ' _tf_install$' "$tmp/symbols"
     grep -q ' _tf_restart$' "$tmp/symbols"
+    if grep -E ' _tf_(fixture|simulate)($|[._])' "$tmp/symbols"; then
+        echo "Unexpected fixture in $target Updater consumer" >&2
+        exit 1
+    fi
     strings -a "$tmp/full" > "$tmp/strings"
     grep -Fq 'org.sparkle-project.Sparkle' "$tmp/strings"
     grep -qx 'upgrade' "$tmp/strings"
@@ -38,7 +48,7 @@ for target in macos-arm64 x86_64-apple-darwin; do
     grep -q ' _tf_check$' "$tmp/symbols"
     grep -q ' _tf_resolve$' "$tmp/symbols"
     grep -Fq '/INSTALL_RECEIPT.json' "$tmp/strings"
-    if grep -E 'TFDriver| _tf_(install|restart|start|fixture)$' "$tmp/symbols" ||
+    if grep -E 'TFDriver| _tf_(install|restart|start|fixture|simulate|create|automatic)$' "$tmp/symbols" ||
        grep -E '^upgrade:?$|Sparkle[.]framework|org[.]sparkle-project|Transfusion[.]bundle|Installing update|^/bin/sh$' "$tmp/strings"; then
         echo "Unexpected installer in $target Session consumer" >&2
         exit 1
@@ -54,7 +64,7 @@ sed -i '' '/^Package {/a\
 blood check
 (unset TF_LIVE; blood run)
 echo "AppKit fixture passed"
-blood build --lto full --target x86_64-apple-darwin -o "$tmp/intel-callbacks"
+blood build --release --lto full --target x86_64-apple-darwin -o "$tmp/intel-callbacks"
 file "$tmp/intel-callbacks"
 if [ -n "${TF_LIVE:-}" ]; then
     blood run
@@ -74,4 +84,24 @@ OBJC
 ' package.blood
     blood run
     echo "Live consumer passed"
+fi
+if [ -n "${BLOOD_ROOT:-}" ]; then
+    # Blood 0.0.23 only grants std.Unsafe to local objc workspace members.
+    mkdir pkg
+    cp -R "$BLOOD_ROOT/pkg/objc" pkg/
+    echo 'Workspace { members: [".", "pkg/objc"] }' > workspace.blood
+    cp base.txt package.blood
+    sed -i '' '/toolchain:/d; /^Package {/a\
+    ffi: Ffi { symbols: ["_Block_copy", "fixture_invoke"], macos: Link { c_sources: ["invoke.m"] } }
+' package.blood
+    cat > invoke.m <<'OBJC'
+#include <stdbool.h>
+bool fixture_invoke(bool (^block)(bool)) { return block(false); }
+OBJC
+    cp "$root/tests/block.txt" main.blood
+    blood pkg add ./pkg/objc --allow-ffi
+    blood build --release -o "$tmp/block"
+    "$tmp/block"
+    blood build --release --lto full --target x86_64-apple-darwin -o "$tmp/intel-block"
+    echo "Captured Updater block passed"
 fi

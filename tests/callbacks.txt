@@ -61,3 +61,42 @@ pub fn main() -> u8 {
         if App.run() { 0 } else { 1 }
     }
 }
+
+@repr(C)
+@derive(Copy)
+priv struct Owner {
+    updates: transfusion.Updater
+}
+
+@c_fn("fixture_owner")
+pub fn owner(raw: u64) -> bool {
+    provide { std.Unsafe, transfusion.Native } {
+        let config = transfusion.Config { repo: "owner/repo", current: "1.0.0" }
+        let updates = transfusion.Updater.fixture(config, transfusion.Fixture {
+            installation: .Homebrew(.Ready),
+            body: r#"{"tag_name":"v2.0.0","body":"Test","draft":false,"prerelease":false}"#
+        })
+        let slot = std.ffi.MutPtr.from_raw<Owner>(raw)
+        slot.write(Owner { updates })
+        updates.check()
+    }
+}
+
+@c_fn("fixture_step")
+pub fn step(raw: u64, phase: u8) -> bool {
+    provide { std.Unsafe, transfusion.Native } {
+        let slot = std.ffi.MutPtr.from_raw<transfusion.Updater>(raw)
+        let u = slot.read()
+        let policy = transfusion.Policy { busy: false }
+        match phase {
+            0 => u.cancel() && u.poll(policy).status is .Cancelled && u.check()
+            1 => u.poll(policy).action is .UpgradeFormula && !u.install(true)
+            2 => u.install(false) && !u.cancel()
+            3 => u.poll(policy).progress is .Some(50)
+            4 => u.poll(policy).status is .RestartRequired && !u.restart(true)
+            5 => u.restart(false) && !u.restart(false)
+            6 => u.poll(policy).status is .Restarting
+            _ => false
+        }
+    }
+}

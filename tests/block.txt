@@ -1,0 +1,23 @@
+namespace sample
+
+priv extern service App {
+    @objc_block("once") fn make(f: |bool| -> bool) -> objc.OnceBlock<fn(bool) -> bool>
+    fn invoke(b: objc.OnceBlock<fn(bool) -> bool>) -> bool = "fixture_invoke"
+}
+
+pub fn main() {
+    provide { transfusion.Native, objc.BlockSys, objc.DarwinBlockRuntime, App } {
+        let u = transfusion.Updater.fixture(
+            transfusion.Config { repo: "owner/repo", current: "1.0.0" },
+            transfusion.Fixture {
+                installation: .Direct,
+                body: r#"{"tag_name":"2.0.0","body":"Test","draft":false,"prerelease":false}"#
+            }
+        )
+        assert u.check() && u.poll(transfusion.Policy { busy: false }).action is .AskSparkle
+        let b = App.make(|busy| u.install(busy))
+        assert App.invoke(b)
+        objc.once_block_release(move b)
+        assert u.poll(transfusion.Policy {}).status is .Installing
+    }
+}

@@ -1,13 +1,13 @@
 # Transfusion
 
 A shared updater for [Blood](https://blood-lang.org/) apps. MIT. Preview
-`v0.1.0-alpha.4`, tested with Blood 0.0.23. The host owns the changelog,
+`v0.1.0-alpha.5`, tested with Blood 0.0.23. The host owns the changelog,
 the automatic update preference and the decision to quit.
 
 ## Install or upgrade
 
 ```sh
-blood pkg add github:cyriltovena/transfusion@v0.1.0-alpha.4 --allow-ffi
+blood pkg add github:cyriltovena/transfusion@v0.1.0-alpha.5 --allow-ffi
 ```
 
 For an existing dependency, change its Git tag and add `allow_ffi: true` on
@@ -33,8 +33,8 @@ Use `Session` for manual, read-only checks across independent callbacks.
 It is an opaque `@repr(C) @derive(Copy)` value with one 64-bit field. The
 library retains the configuration and release. Keep only the session in
 the native instance variable. No nested run loop, host URL session or
-private bridge symbols are necessary. The existing `Updater` API still
-supports installs and automatic checks.
+private bridge symbols are necessary. Use the same storage pattern with
+`Updater` for installs and automatic checks.
 
 A release build that uses only `Session` keeps the GitHub client and
 source checks. It drops the upgrade, install UI and relaunch code.
@@ -89,10 +89,20 @@ same session slot. They skip the network and provider probes. Use status
 
 ## App integration with installation support
 
-Create one updater per process. Keep it in the host's state. Use
-`provide { transfusion.Native }` in the root. Give helpers
-`needs { transfusion.Native }`. Use the main thread with an active macOS
-event loop. A tight loop that blocks AppKit will also block callbacks.
+**Migration from alpha.4**. Construct one `Updater` on the main thread.
+`Updater.new` now needs `transfusion.Native`. Use `provide { transfusion.Native }`
+in the root or callback and `needs { transfusion.Native }` in helpers.
+Read-only `Session` callers need no changes.
+
+`Updater` is an opaque one-word `@repr(C) @derive(Copy)` value. Keep it in
+a Blood state record, an aligned AppKit ivar or a main-thread block.
+Transfusion owns the configuration, release and consent for the current
+check. All copies address the same operation, including after a retry.
+Discard obsolete timers and prompts before a new check. Use one process
+owner and one poll timer. Do not mix `Session` and `Updater` in that process.
+A new owner replaces an idle or completed owner. Old handles then report
+`.Cancelled`. Construction during active work produces an inert handle
+that reports `.Failed(.Configuration)`. Keep the main event loop responsive.
 
 ```blood
 let updates = transfusion.Updater.new(transfusion.Config {
@@ -103,6 +113,17 @@ let updates = transfusion.Updater.new(transfusion.Config {
 let started = updates.check()
 ```
 
+For an AppKit host, store the handle once with `slot.write(updates)`.
+Use `provide { std.Unsafe, transfusion.Native }` for the host's pointer access.
+Read the handle in each callback. No write-back is necessary.
+
+```blood
+let slot = std.ffi.MutPtr.from_raw<transfusion.Updater>(raw)
+let updates = slot.read()
+let snapshot = updates.poll(transfusion.Policy { automatic: opted_in, busy: busy })
+```
+
+See the [callback test](tests/callbacks.txt) and [block test](tests/block.txt).
 Use the **running** version and trusted constants. For Leech, use the binary's
 formula and omit the bundle ID. For Bloodshot, use its formula and bundle ID.
 Omit both fields for GitHub metadata only. Use `probe_formula: false` for
@@ -142,6 +163,46 @@ if snapshot.release is .Some(release) {
   Keep the host's normal termination veto active. Never force quit.
   `.Restarting` means handoff began. Busy vetoes keep the request pending.
   Sparkle can finish a prepared update on a later voluntary quit.
+
+### Blood UI quit event
+
+For direct apps, `restart(false)` returns false even when Sparkle accepts
+the handoff. Check for `.Restarting` and continue to pump the host loop.
+Blood 0.0.23 returns `NSTerminateCancel` for a live window and queues
+`EV_QUIT(UI_QUIT_APP)`. Check the veto again on that event. If safe,
+perform normal loop teardown and exit. If busy, keep the app open.
+Transfusion never retries the quit request. Once safe, the host can quit
+voluntarily. Do not call `restart` again or start a second installer.
+
+### Offline install tests
+
+Use a disposable test host. **Record the restart result without exiting.**
+Replace only the constructor in a test build. Keep the fixture out of
+production entry points. No environment variable or release field enables it.
+
+```blood
+let updates = transfusion.Updater.fixture(config, transfusion.Fixture {
+    body: r#"{"tag_name":"v2.0.0","body":"Plain text","draft":false,"prerelease":false}"#,
+    installation: .Homebrew(.Ready)
+})
+```
+
+- Use a lower current version. Call `check()` and poll once for `.Available`.
+  Or start with `poll(Policy { automatic: true })` for `.Checking`. The next
+  poll delivers the response. The fixture clock never advances to another day.
+  Manual retries reuse the same input. Set `http_status` to 0 for network
+  failure or 429 for rate limit. The default is 200.
+- Use `.Unknown` (default), `.Homebrew(.Pinned)` or `.Homebrew(.Unavailable)`
+  for display only. Use `.Homebrew(.Ready)` or `.Direct` to test installs.
+  An automatic install waits while busy. Pass the current consent on every poll.
+- Installation starts at 0 percent. The next poll reports 50 percent,
+  then `.RestartRequired` at 100 percent. Set `outcome` to `.InstallFailure`,
+  `.SignatureFailure` or `.RestartFailure` to test errors. The default is
+  `.Success`. A busy veto leaves the restart pending.
+- Successful handoff sets `.Restarting` and returns true for Homebrew or
+  false for direct apps. The fixture sends no quit event. It never uses
+  the network, probes, commands, install UI, Sparkle or a relaunch helper.
+  Test the host's final quit decision separately.
 
 ## Provider boundaries
 
@@ -230,5 +291,10 @@ tag by default. They use `nm` and `strings` on both release architectures
 to check the read-only and installer builds. Set `TF_LIVE=1` for public
 Leech HTTPS checks in native and consumer tests. The Intel consumer uses `blood build --lto full --target
 x86_64-apple-darwin` to avoid a Blood 0.0.23 LLVM relocation error.
+Set `BLOOD_ROOT` to an absolute Blood v0.0.23 source checkout for two
+additional tests. The consumer uses its local `pkg/objc` workspace member
+for a captured one-shot block. The signing test sends a simulated Sparkle
+quit request to the actual Blood window delegate in a disposable app.
+It checks the queued quit event and skips real termination.
 Test a complete direct update with your real distribution signature,
 notarization and host veto before enabling automatic installs.

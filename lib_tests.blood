@@ -118,3 +118,124 @@ test "callback fixtures cover current notes and typed failures without network a
         assert offline.poll().status is .Failed(.Network)
     }
 }
+
+priv fn simulated(source: Installation, outcome: Outcome) -> Updater needs { Native } {
+    let config = Config { repo: "owner/repo", current: "1.0.0", install_ui: true }
+    let body = r#"{"tag_name":"v2.0.0","body":"$(exit 1)","draft":false,"prerelease":false}"#
+    Updater.fixture(config, Fixture { body, installation: source, outcome })
+}
+
+test "copies share manual checks, vetoes and a single simulated Homebrew handoff" {
+    if std.os.target() != .MacOs { return }
+    provide { Native } {
+        let u = simulated(.Homebrew(.Ready), .Success)
+        let copy = u
+        let idle = Policy { busy: false }
+        assert u.poll(idle).status is .Idle
+        assert u.check() && !copy.check()
+        let refused = simulated(.Direct, .Success)
+        assert !refused.check() && !refused.cancel()
+        assert refused.poll(idle).status is .Failed(.Configuration)
+        assert copy.cancel() && u.poll(idle).status is .Cancelled
+        assert copy.check()
+        let snap = u.poll(Policy { automatic: true, busy: false })
+        assert snap.status is .Available && snap.action is .UpgradeFormula
+        assert snap.release is .Some(r) && r.tag == "v2.0.0" && r.notes == "$(exit 1)"
+        assert copy.poll(Policy {}).action is .Defer && !u.install(true)
+        assert u.install(false) && !copy.install(false) && !copy.cancel()
+        let during = copy.poll(idle)
+        assert during.status is .Installing && during.progress is .Some(50)
+        assert during.release is .Some(r) && r.tag == "v2.0.0"
+        assert u.poll(idle).status is .RestartRequired
+        assert !u.restart(true) && !copy.check()
+        assert copy.poll(idle).progress is .Some(100)
+        assert copy.restart(false) && !u.restart(false)
+        assert u.poll(idle).status is .Restarting
+    }
+}
+
+test "automatic direct install respects consent and never quits" {
+    if std.os.target() != .MacOs { return }
+    provide { Native } {
+        let u = simulated(.Direct, .Success)
+        let copy = u
+        let busy = Policy { automatic: true }
+        let idle = Policy { automatic: true, busy: false }
+        assert u.poll(busy).status is .Checking
+        assert copy.poll(busy).action is .Defer
+        assert u.poll(Policy {}).status is .Available
+        assert copy.poll(idle).action is .AskSparkle
+        let next = simulated(.Direct, .Success)
+        assert !copy.check() && !u.install(false) && !u.cancel()
+        assert u.poll(idle).status is .Cancelled
+        assert next.poll(idle).status is .Checking
+        assert next.poll(idle).progress is .Some(0)
+        assert next.poll(Policy {}).progress is .Some(50)
+        assert next.poll(idle).status is .RestartRequired
+        assert !next.restart(true) && next.poll(idle).status is .RestartRequired
+        assert !next.restart(false) && next.poll(idle).status is .Restarting
+    }
+}
+
+test "unverified or pinned providers never install" {
+    if std.os.target() != .MacOs { return }
+    provide { Native } {
+        let policy = Policy { automatic: true, busy: false }
+        for source in [Installation.Homebrew(.Pinned), Installation.Homebrew(.Unavailable), Installation.Unknown] {
+            let u = simulated(source, .Success)
+            assert u.poll(policy).status is .Checking
+            let snapshot = u.poll(policy)
+            assert snapshot.status is .Available && snapshot.action is .ShowRelease
+            match source {
+                .Unknown => { assert snapshot.installation is .Unknown }
+                .Homebrew(.Unavailable) => { assert snapshot.installation is .Homebrew(.Unavailable) }
+                .Homebrew(.Pinned) => { assert snapshot.installation is .Homebrew(.Pinned) }
+                _ => { assert false }
+            }
+            assert !u.install(false) && !u.restart(false)
+        }
+    }
+}
+
+test "simulated failures keep release metadata and permit a manual retry" {
+    if std.os.target() != .MacOs { return }
+    provide { Native } {
+        let idle = Policy { busy: false }
+        for failure in [Outcome.InstallFailure, Outcome.SignatureFailure, Outcome.RestartFailure] {
+            let u = simulated(.Direct, failure)
+            assert u.check() && u.poll(idle).action is .AskSparkle
+            assert u.install(false) && u.poll(idle).status is .Installing
+            let end = u.poll(idle)
+            match failure {
+                .InstallFailure => { assert end.status is .Failed(.Upgrade) }
+                .SignatureFailure => { assert end.status is .Failed(.Signature) }
+                .RestartFailure => {
+                    assert end.status is .RestartRequired && !u.restart(false)
+                    assert u.poll(idle).status is .Failed(.Relaunch)
+                }
+                .Success => { assert false }
+            }
+            assert u.poll(idle).release is .Some(_)
+            assert u.check() && u.cancel()
+        }
+    }
+}
+
+test "offline checks use the same response validation for every attempt" {
+    if std.os.target() != .MacOs { return }
+    provide { Native } {
+        let config = Config { repo: "owner/repo", current: "1.0.0" }
+        let idle = Policy { busy: false }
+        let invalid = Updater.fixture(config, Fixture { body: "{}", installation: .Direct })
+        assert invalid.check() && invalid.poll(idle).status is .Failed(.Response)
+        assert !invalid.install(false)
+        let limited = Updater.fixture(config, Fixture { body: "", http_status: 429 })
+        assert limited.check() && limited.poll(idle).status is .Failed(.RateLimit)
+        assert limited.check() && limited.poll(idle).http_status == 429
+        let body = r#"{"tag_name":"v1.0.0","body":"Current","draft":false,"prerelease":false}"#
+        let current = Updater.fixture(config, Fixture { body, installation: .Homebrew(.Ready) })
+        assert current.check() && current.poll(idle).status is .Current
+        assert current.poll(idle).release is .Some(r) && !r.available && r.notes == "Current"
+        assert !current.install(false) && !current.restart(false)
+    }
+}

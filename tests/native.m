@@ -43,8 +43,15 @@ static void checkHTTP(void) {
 
 static void checkLive(void) {
     NSData *config = [@"{\"repo\":\"cyriltovena/leech\",\"current\":\"0.0.1\"}" dataUsingEncoding:NSUTF8StringEncoding];
-    uint64_t token = tf_start(config.bytes, config.length, false);
-    assert(token && !tf_due() && !tf_start(config.bytes, config.length, false));
+    uint64_t token = tf_create(config.bytes, config.length);
+    assert(token && tf_start(token) && !tf_start(token) && !tf_automatic(token, true));
+    assert(!tf_create(config.bytes, config.length));
+    TFSession *old = current;
+    NSURLSessionDataTask *attempt = old.request;
+    assert(tf_cancel(token) && tf_start(token));
+    assert(current != old && current.token == old.token);
+    [old URLSession:NSURLSession.sharedSession task:attempt didCompleteWithError:[NSError errorWithDomain:NSURLErrorDomain code:-999 userInfo:nil]];
+    assert(old.state == TFCancelled && tf_state(token) == TFChecking);
     spin(TFChecking);
     assert(tf_state(token) == TFResponse && tf_http(token) == 200);
     NSMutableData *data = [NSMutableData dataWithLength:tf_size(token, false)];

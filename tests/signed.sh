@@ -29,6 +29,10 @@ cat > "$tmp/fixture.m" <<'OBJC'
 #import "updater.m"
 #import <assert.h>
 #import <Sparkle/Sparkle.h>
+#ifdef TF_BLOOD_UI
+#import "ui_abi.h"
+#import "ui_host_abi.h"
+#endif
 @interface InvalidItem : NSObject
 @end
 @implementation InvalidItem
@@ -47,9 +51,43 @@ static void checkDriver(id instance) {
     [d showUpdateFoundWithAppcastItem:item state:item reply:^(SPUUserUpdateChoice c) { choice = c; }];
     assert(phase == TFSignature && choice == SPUUserUpdateChoiceDismiss);
     choice = -1;
-    [d showReadyToInstallAndRelaunch:^(SPUUserUpdateChoice c) { choice = c; }];
+    driver = d;
+    current = [TFSession new];
+    current.token = 1;
+    current.source = TFDirect;
+    current.state = TFRestartRequired;
+#ifdef TF_BLOOD_UI
+    [NSApplication sharedApplication];
+    [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
+    uint64_t host = blood_ui_open(96, 64, (const uint8_t *)"Test", 4,
+        UI_WINDOW_STANDARD | UI_WINDOW_START_HIDDEN | UI_WINDOW_SCALE_1X);
+    assert(host && NSApp.delegate);
+    HostEvent events[64];
+    while (blood_ui_poll(host, 0, events, 64)) {}
+#endif
+    [d showReadyToInstallAndRelaunch:^(SPUUserUpdateChoice c) {
+        choice = c;
+#ifdef TF_BLOOD_UI
+        // Stand in for Sparkle's quit event. Exercise the real Blood delegate
+        // without asking AppKit to terminate the process.
+        assert([NSApp.delegate applicationShouldTerminate:NSApp] == NSTerminateCancel);
+#endif
+    }];
     assert(phase == TFRestartRequired && choice == -1 && ![d updaterShouldRelaunchApplication:item]);
-    [d approve];
+    assert(!tf_restart(1) && tf_state(1) == TFRestarting && !d.readyToRestart);
+    assert(!tf_restart(1));
+    [d showInstallingUpdateWithApplicationTerminated:NO retryTerminatingApplication:^{ assert(false); }];
+#ifdef TF_BLOOD_UI
+    unsigned quits = 0;
+    uint64_t n;
+    while ((n = blood_ui_poll(host, 0, events, 64))) {
+        for (uint64_t i = 0; i < n; ++i) {
+            if (events[i].kind == 10 && events[i].mods == UI_QUIT_APP) ++quits;
+        }
+    }
+    assert(quits == 1);
+    blood_ui_close(host);
+#endif
     assert(choice == SPUUserUpdateChoiceInstall && [d updaterShouldRelaunchApplication:item]);
 }
 int main(void) {
@@ -63,13 +101,20 @@ int main(void) {
             return 0;
         }
         assert(plugin && !plugin.loaded);
-        id<TFUpdateDriver> driver = loadDriver(plugin);
+        driver = loadDriver(plugin);
         assert(driver && [driver prepare] && !driver.sessionInProgress && !driver.readyToRestart);
         checkDriver(driver);
     }
 }
 OBJC
-clang -Inative -F"$sdk" -fno-autolink -fobjc-arc -arch arm64 -arch x86_64 -mmacosx-version-min=15.0 -framework Foundation -framework AppKit -framework Security "$tmp/fixture.m" -o "$app/Contents/MacOS/Fixture"
+extra=(-Inative)
+if [[ -n ${BLOOD_ROOT:-} ]]; then
+    ui="$BLOOD_ROOT/pkg/ui"
+    extra+=(-DTF_BLOOD_UI -std=c23 -I"$ui" -I"$ui/mac" "$ui/mac/"{shell,metal,a11y}_mac.m
+        -framework Metal -framework QuartzCore -framework CoreText -framework ImageIO
+        -framework UniformTypeIdentifiers -framework Carbon -framework CoreVideo -framework IOSurface -framework CoreGraphics)
+fi
+clang "${extra[@]}" -F"$sdk" -fno-autolink -fobjc-arc -arch arm64 -arch x86_64 -mmacosx-version-min=15.0 -framework Foundation -framework AppKit -framework Security "$tmp/fixture.m" -o "$app/Contents/MacOS/Fixture"
 python3 scripts/sparkle.py stage "$sdk" owner/sample "$app" "$tmp/direct" --public-key "$public"
 test ! -e "$app/Contents/Frameworks"
 test ! -e "$app/Contents/PlugIns"

@@ -1,6 +1,6 @@
 Package {
     name: "transfusion"
-    version: "0.1.0-alpha.4"
+    version: "0.1.0-alpha.5"
     ffi: Ffi {
         symbols: ["tf_*"]
         macos: Link {

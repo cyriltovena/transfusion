@@ -3,9 +3,12 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-bool tf_due(void) { return false; }
+uint64_t tf_create(const uint8_t *p, size_t n) { return 0; }
+bool tf_automatic(uint64_t id, bool enabled) { return false; }
+uint64_t tf_simulate(const uint8_t *p, size_t n, uint64_t http, const uint8_t *body, size_t len,
+                     uint64_t source, uint64_t failure) { return 0; }
 uint64_t tf_check(const uint8_t *p, size_t n) { return 0; }
-uint64_t tf_start(const uint8_t *p, size_t n, bool automatic) { return 0; }
+bool tf_start(uint64_t id) { return false; }
 uint64_t tf_fixture(const uint8_t *p, size_t n, uint64_t http, const uint8_t *body, size_t len) { return 0; }
 uint64_t tf_state(uint64_t id) { return 19; }
 uint64_t tf_source(uint64_t id) { return 0; }
