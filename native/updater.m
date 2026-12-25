@@ -18,6 +18,8 @@ static NSString *runningExecutable(void) {
     return canonical([NSString stringWithUTF8String:path]);
 }
 
+static const size_t maxBody = 1024 * 1024;
+
 static TFState responseState(NSHTTPURLResponse *http, NSURL *expected) {
     if (![http isKindOfClass:NSHTTPURLResponse.class] || ![http.URL isEqual:expected]) return TFBadResponse;
     if (http.statusCode == 200) return TFResponse;
@@ -34,6 +36,8 @@ static TFState responseState(NSHTTPURLResponse *http, NSURL *expected) {
 @property(copy) NSDictionary *config;
 @property(weak) NSURLSessionDataTask *request;
 @property(strong) NSMutableData *data;
+@property(copy) NSData *savedRelease;
+@property BOOL fixture;
 @property(strong) TFKeg *keg;
 @property(copy) NSString *next, *launchPath;
 @property(strong) NSPanel *panel;
@@ -69,14 +73,19 @@ static double nextCheck;
     else self.bar.doubleValue = percent;
 }
 
-- (void)fetch {
+- (NSURL *)releaseURL {
     NSString *repo = self.config[@"repo"];
     if (!matches(repo, @"[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}") ||
         [repo.lastPathComponent isEqual:@"."] || [repo.lastPathComponent isEqual:@".."]) {
         self.state = TFConfiguration;
-        return;
+        return nil;
     }
-    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", repo]];
+    return [NSURL URLWithString:[NSString stringWithFormat:@"https://api.github.com/repos/%@/releases/latest", repo]];
+}
+
+- (void)fetch {
+    NSURL *url = [self releaseURL];
+    if (!url) return;
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
     [request setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
     [request setValue:@"Transfusion/0.1" forHTTPHeaderField:@"User-Agent"];
@@ -102,7 +111,7 @@ static double nextCheck;
 }
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
     if (self.state != TFChecking) return;
-    if (self.data.length + data.length > 1024 * 1024) {
+    if (self.data.length + data.length > maxBody) {
         self.state = TFBadResponse;
         [task cancel];
         return;
@@ -163,48 +172,95 @@ static TFSession *session(uint64_t token) {
 bool tf_due(void) {
     return NSThread.isMainThread && NSProcessInfo.processInfo.systemUptime >= nextCheck;
 }
+static TFSession *begin(const uint8_t *bytes, size_t count) {
+    if (!NSThread.isMainThread || current.state == TFChecking || current.state == TFResponse ||
+        (current.state >= TFInstalling && current.state <= TFRestarting) || driver.updater.sessionInProgress) return nil;
+    TFSession *s = [TFSession new];
+    s.token = current.token + 1;
+    s.percent = 101;
+    s.config = json([NSData dataWithBytes:bytes length:count]);
+    current = s;
+    return s;
+}
+
 uint64_t tf_start(const uint8_t *bytes, size_t count, bool automatic) {
-    if (!NSThread.isMainThread) return 0;
     @autoreleasepool {
-        double now = NSProcessInfo.processInfo.systemUptime;
-        if ((automatic && now < nextCheck) || current.state == TFChecking || current.state == TFResponse ||
-            (current.state >= TFInstalling && current.state <= TFRestarting) || driver.updater.sessionInProgress) return 0;
-        nextCheck = now + 86400;
-        TFSession *s = [TFSession new];
-        s.token = current.token + 1;
-        s.percent = 101;
-        s.config = json([NSData dataWithBytes:bytes length:count]);
-        current = s;
+        if (automatic && !tf_due()) return 0;
+        TFSession *s = begin(bytes, count);
+        if (!s) return 0;
+        nextCheck = NSProcessInfo.processInfo.systemUptime + 86400;
         [s fetch];
         return s.token;
     }
 }
+
+uint64_t tf_fixture(const uint8_t *bytes, size_t count, uint64_t http, const uint8_t *body, size_t length) {
+    @autoreleasepool {
+        TFSession *s = begin(bytes, count);
+        NSURL *url = [s releaseURL];
+        if (!url) return s.token;
+        s.fixture = YES;
+        if (http == 0) {
+            s.state = TFNetwork;
+        } else if (http < 100 || http > 599 || length > maxBody) {
+            s.state = TFBadResponse;
+        } else {
+            s.http = http;
+            NSHTTPURLResponse *response = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:http
+                HTTPVersion:@"HTTP/1.1" headerFields:nil];
+            s.state = responseState(response, url);
+            if (s.state == TFResponse) s.data = [NSMutableData dataWithBytes:body length:length];
+        }
+        return s.token;
+    }
+}
+
 uint64_t tf_state(uint64_t id) {
     if (!NSThread.isMainThread) return TFUnsupported;
     if (!id) return TFIdle;
-    return session(id) ? current.state : TFUnsupported;
+    return session(id) ? current.state : TFCancelled;
 }
 bool tf_cancel(uint64_t id) {
     if (tf_state(id) != TFChecking && tf_state(id) != TFResponse) return false;
     current.state = TFCancelled;
     [current.request cancel];
     current.data = nil;
+    current.savedRelease = nil;
     return true;
 }
 uint64_t tf_source(uint64_t id) { return session(id).source; }
 uint64_t tf_http(uint64_t id) { return session(id).http; }
 uint64_t tf_progress(uint64_t id) { return session(id) ? current.percent : 101; }
-uint64_t tf_size(uint64_t id) { return session(id).data.length; }
-bool tf_read(uint64_t id, uint8_t *out, size_t size) {
-    if (tf_state(id) != TFResponse || !size || size != current.data.length) return false;
-    [current.data getBytes:out length:size];
-    return true;
+
+// A response is readable only until the first poll consumes it. Later
+// callbacks see only the validated Release, never the original GitHub JSON.
+static NSData *payload(uint64_t token, bool installed) {
+    TFSession *s = session(token);
+    if (installed) return [s.config[@"current"] dataUsingEncoding:NSUTF8StringEncoding];
+    return s.state == TFResponse ? s.data : s.savedRelease;
 }
-void tf_resolve(uint64_t id, const uint8_t *target, size_t size, bool valid) {
+uint64_t tf_size(uint64_t id, bool installed) {
+    @autoreleasepool { return payload(id, installed).length; }
+}
+bool tf_read(uint64_t id, bool installed, uint8_t *out, size_t size) {
+    @autoreleasepool {
+        NSData *bytes = payload(id, installed);
+        if (!size || size != bytes.length) return false;
+        [bytes getBytes:out length:size];
+        return true;
+    }
+}
+void tf_resolve(uint64_t id, const uint8_t *target, size_t size, bool valid,
+                const uint8_t *cache, size_t length) {
     if (tf_state(id) != TFResponse) return;
     @autoreleasepool {
         current.data = nil;
         if (!valid) { current.state = TFBadResponse; return; }
+        if (length) current.savedRelease = [NSData dataWithBytes:cache length:length];
+        if (current.fixture) {
+            current.state = size ? TFAvailable : TFCurrent;
+            return;
+        }
         current.next = [[NSString alloc] initWithBytes:target length:size encoding:NSUTF8StringEncoding];
         current.state = TFChecking;
         [current detect];

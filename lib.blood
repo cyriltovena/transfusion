@@ -1,6 +1,7 @@
 namespace transfusion
 
 /// Display data only. Never use release text as an install command or trust anchor.
+@derive(std.Json)
 pub struct Release {
     pub version: str
     pub notes: str

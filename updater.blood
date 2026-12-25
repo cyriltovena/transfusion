@@ -34,14 +34,15 @@ pub struct Snapshot {
 pub extern service Native {
     priv fn due() -> bool = "tf_due"
     priv fn start(config: [u8], automatic: bool) -> u64 = "tf_start"
+    priv fn fixture(config: [u8], http: u64, body: [u8]) -> u64 = "tf_fixture"
     priv fn cancel(id: u64) -> bool = "tf_cancel"
     priv fn state(id: u64) -> u64 = "tf_state"
     priv fn source(id: u64) -> u64 = "tf_source"
     priv fn progress(id: u64) -> u64 = "tf_progress"
     priv fn http(id: u64) -> u64 = "tf_http"
-    priv fn size(id: u64) -> u64 = "tf_size"
-    priv fn read(id: u64, mut out: [u8]) -> bool = "tf_read"
-    priv fn resolve(id: u64, target: [u8], valid: bool) = "tf_resolve"
+    priv fn size(id: u64, installed: bool) -> u64 = "tf_size"
+    priv fn read(id: u64, installed: bool, mut out: [u8]) -> bool = "tf_read"
+    priv fn resolve(id: u64, target: [u8], valid: bool, cache: [u8]) = "tf_resolve"
     priv fn install(id: u64) -> bool = "tf_install"
     priv fn restart(id: u64) -> bool = "tf_restart"
 }
@@ -82,22 +83,75 @@ priv fn decode_response(current: str, data: [u8]) -> Option<Option<Release>> {
     decoded
 }
 
-priv fn Updater.receive(mut u: Updater) needs { Native } {
-    let id = u.session
-    let size = Native.size(id)
+priv fn read_bytes(id: u64, installed: bool) -> Vec<u8> needs { Native } {
+    let size = Native.size(id, installed)
     let data = Vec.filled<u8>(size, 0)
-    if Native.read(id, mut data.items.slice_mut(0, size)) {
-        if decode_response(u.config.current, data) is .Some(item) {
-            u.release = item
-            if u.release is .Some(r) && r.available {
-                Native.resolve(id, r.version, true)
-            } else {
-                Native.resolve(id, "", true)
-            }
-            return
-        }
+    if size > 0 && Native.read(id, installed, mut data.items.slice_mut(0, size)) { return data }
+    []
+}
+
+// Consume a GitHub response once. Only callback sessions need a native release cache.
+priv fn receive(id: u64, current: str, cache: bool) -> Option<Release> needs { Native } {
+    let decoded = decode_response(current, read_bytes(id, false))
+    if decoded is .Some(.Some(r)) {
+        let target = if r.available { r.version.clone() } else { "" }
+        let saved = if cache { std.json.encode(r) } else { "" }
+        Native.resolve(id, target, true, saved)
+        return .Some(r.clone())
     }
-    Native.resolve(id, "", false)
+    Native.resolve(id, "", decoded.is_some(), "")
+    .None
+}
+
+/// A read-only manual check. Store this value in an AppKit ivar, never a pointer to a Blood owner.
+@repr(C)
+@derive(Copy)
+pub struct Session {
+    priv token: u64
+}
+
+priv fn handle(token: u64) -> Option<Session> {
+    if token == 0 { return .None }
+    .Some(Session { token })
+}
+
+pub fn Session.check(config: Config) -> Option<Session> needs { Native } {
+    handle(Native.start(std.json.encode(config), false))
+}
+
+/// Supply a deterministic HTTP result. No network, provider probe, install or restart.
+pub fn Session.fixture(config: Config, http_status: u64, body: str) -> Option<Session> needs { Native } {
+    handle(Native.fixture(std.json.encode(config), http_status, body))
+}
+
+pub fn Session.cancel(s: Session) -> bool needs { Native } {
+    Native.cancel(s.token)
+}
+
+priv fn cached_release(id: u64) -> Option<Release> needs { Native } {
+    let bytes = read_bytes(id, false)
+    if bytes.is_empty() { return .None }
+    let text = std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None }
+    let item: Release = std.json.decode(text) catch { std.json.Bad { .. } => return .None }
+    .Some(item)
+}
+
+pub fn Session.poll(s: Session) -> Snapshot needs { Native } {
+    let id = s.token
+    let code = Native.state(id)
+    let release: Option<Release> = if code == 7 {
+        let current = std.text.from_utf8(read_bytes(id, true)) ?? ""
+        let item = receive(id, current, true)
+        if Native.state(id) == 1 { .None } else { item }
+    } else if code == 2 || code == 3 {
+        cached_release(id)
+    } else {
+        .None
+    }
+    Snapshot {
+        status: status(Native.state(id)), release, installation: installation(Native.source(id)),
+        action: .ShowRelease, progress: .None, http_status: Native.http(id)
+    }
 }
 
 priv fn status(code: u64) -> Status {
@@ -148,7 +202,7 @@ pub fn Updater.poll(mut u: Updater, policy: Policy) -> Snapshot needs { Native }
     }
     if !policy.automatic { u.automatic = false }
     let id = u.session
-    if Native.state(id) == 7 { u.receive() }
+    if Native.state(id) == 7 { u.release = receive(id, u.config.current, false) }
     let source = installation(Native.source(id))
     let state = status(Native.state(id))
     let offer = if state is .Available { action(source, busy) } else { Action.ShowRelease }

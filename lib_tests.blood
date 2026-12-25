@@ -74,3 +74,47 @@ test "rejects malformed data and unknown provider values" {
     assert status(99) is .Failed(.Unsupported)
     assert installation(99) is .Unknown
 }
+
+test "copies share one read-only session and stale callbacks cannot cancel a retry" {
+    if std.os.target() != .MacOs { return }
+    provide { Native } {
+        let config = Config { repo: "owner/repo", current: "1.0.0" }
+        let body = r#"{"tag_name":"v1.1.0","body":"こんにちは <script>","draft":false,"prerelease":false}"#
+        let .Some(first) = Session.fixture(config, 200, body) else { assert false; return }
+        let copy = first
+        assert Session.fixture(config, 200, body) is .None
+        assert copy.cancel() && !first.cancel()
+        assert first.poll().status is .Cancelled
+        let .Some(second) = Session.fixture(config, 200, body) else { assert false; return }
+        assert !first.cancel()
+        let snapshot = second.poll()
+        assert snapshot.status is .Available && snapshot.http_status == 200
+        assert snapshot.action is .ShowRelease && snapshot.installation is .Unknown
+        assert snapshot.release is .Some(r) && r.tag == "v1.1.0" && r.available
+        assert second.poll().release is .Some(r) && r.notes == "こんにちは <script>"
+        assert first.poll().release is .None
+        assert !second.cancel()
+        let .Some(third) = Session.fixture(config, 200, body) else { assert false; return }
+        assert second.poll().status is .Cancelled && second.poll().release is .None
+        assert !second.cancel() && third.cancel()
+    }
+}
+
+test "callback fixtures cover current notes and typed failures without network access" {
+    if std.os.target() != .MacOs { return }
+    provide { Native } {
+        let config = Config { repo: "owner/repo", current: "1.0.0" }
+        let body = r#"{"tag_name":"1.0.0","body":"Current notes","draft":false,"prerelease":false}"#
+        let .Some(s) = Session.fixture(config, 200, body) else { assert false; return }
+        assert s.poll().status is .Current
+        assert s.poll().release is .Some(r) && !r.available && r.notes == "Current notes"
+        let .Some(bad) = Session.fixture(config, 200, "{}") else { assert false; return }
+        assert bad.poll().status is .Failed(.Response)
+        let .Some(limited) = Session.fixture(config, 429, body) else { assert false; return }
+        assert limited.poll().status is .Failed(.RateLimit) && limited.poll().http_status == 429
+        let .Some(missing) = Session.fixture(config, 404, "") else { assert false; return }
+        assert missing.poll().status is .Failed(.Http) && missing.poll().release is .None
+        let .Some(offline) = Session.fixture(config, 0, "") else { assert false; return }
+        assert offline.poll().status is .Failed(.Network)
+    }
+}

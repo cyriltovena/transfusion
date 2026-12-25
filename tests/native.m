@@ -47,10 +47,10 @@ static void checkLive(void) {
     assert(token && !tf_due() && !tf_start(config.bytes, config.length, false));
     spin(TFChecking);
     assert(tf_state(token) == TFResponse && tf_http(token) == 200);
-    NSMutableData *data = [NSMutableData dataWithLength:tf_size(token)];
-    assert(tf_read(token, data.mutableBytes, data.length));
+    NSMutableData *data = [NSMutableData dataWithLength:tf_size(token, false)];
+    assert(tf_read(token, false, data.mutableBytes, data.length));
     assert([json(data)[@"tag_name"] hasPrefix:@"v"]);
-    tf_resolve(token, (const uint8_t *)"1.0.0", 5, true);
+    tf_resolve(token, (const uint8_t *)"1.0.0", 5, true, NULL, 0);
     spin(TFChecking);
     assert(tf_state(token) == TFAvailable && tf_source(token) == TFUnknown);
     assert(!tf_install(token) && !tf_restart(token));

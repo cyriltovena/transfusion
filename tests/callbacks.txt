@@ -1,0 +1,63 @@
+namespace sample
+
+priv extern service App {
+    fn run() -> bool = "fixture_run"
+}
+
+@repr(C)
+@derive(Copy)
+priv struct State {
+    session: transfusion.Session
+}
+
+@c_fn("fixture_check")
+pub fn check(raw: u64, live: bool) -> bool {
+    provide { std.Unsafe, transfusion.Native } {
+        let config = transfusion.Config {
+            repo: "cyriltovena/leech", current: "0.0.1",
+            formula: "cyriltovena/tap/leech", probe_formula: false
+        }
+        let result = if live {
+            transfusion.Session.check(config)
+        } else {
+            let json = r#"{"tag_name":"v1.0.1","body":"Fixture notes","draft":false,"prerelease":false}"#
+            transfusion.Session.fixture(config, 200, json)
+        }
+        let .Some(session) = result else { return false }
+        let slot = std.ffi.MutPtr.from_raw<State>(raw)
+        slot.write(State { session })
+        true
+    }
+}
+
+@c_fn("fixture_poll")
+pub fn tick(raw: u64) -> u8 {
+    provide { std.Unsafe, transfusion.Native } {
+        let slot = std.ffi.MutPtr.from_raw<transfusion.Session>(raw)
+        let session = slot.read()
+        let snapshot = session.poll()
+        if snapshot.status is .Checking { return 1 }
+        if snapshot.status is .Cancelled { return 2 }
+        if snapshot.status is .Available && snapshot.http_status == 200 && snapshot.action is .ShowRelease {
+            if snapshot.release is .Some(r) && r.available && r.tag.starts_with("v") {
+                if r.notes == "Fixture notes" { return 3 }
+                return 4
+            }
+        }
+        0
+    }
+}
+
+@c_fn("fixture_cancel")
+pub fn cancel(raw: u64) -> bool {
+    provide { std.Unsafe, transfusion.Native } {
+        let slot = std.ffi.MutPtr.from_raw<State>(raw)
+        slot.read().session.cancel()
+    }
+}
+
+pub fn main() -> u8 {
+    provide { App } {
+        if App.run() { 0 } else { 1 }
+    }
+}

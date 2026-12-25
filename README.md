@@ -1,13 +1,13 @@
 # Transfusion
 
 A shared updater for [Blood](https://blood-lang.org/) apps. MIT. Preview
-`v0.1.0-alpha.2`, tested with Blood 0.0.23. The host owns the changelog,
+`v0.1.0-alpha.3`, tested with Blood 0.0.23. The host owns the changelog,
 the automatic update preference and the decision to quit.
 
-## Install or migrate from alpha.1
+## Install or upgrade
 
 ```sh
-blood pkg add github:cyriltovena/transfusion@v0.1.0-alpha.2 --allow-ffi
+blood pkg add github:cyriltovena/transfusion@v0.1.0-alpha.3 --allow-ffi
 ```
 
 For an existing dependency, change its Git tag and add `allow_ffi: true` on
@@ -24,7 +24,60 @@ and `notes` (untrusted plain text). Update any literal constructors.
 GitHub HTTPS link. It ignores remote URLs. Never execute release text, load
 it as HTML or pass it to a shell.
 
-## App integration
+## AppKit callbacks
+
+Use `Session` for manual, read-only checks across independent callbacks.
+It is an opaque `@repr(C) @derive(Copy)` value with one 64-bit field. The
+library retains the configuration and release. Keep only the session in
+the native instance variable. No nested run loop, host URL session or
+private bridge symbols are necessary. The existing `Updater` API still
+supports installs and automatic checks.
+
+In a main-thread callback, use a valid aligned slot for a `Session`.
+The host owns the slot. Write it only when the check starts.
+
+```blood
+// Inside the host's check callback, which returns bool.
+provide { std.Unsafe, transfusion.Native } {
+    let config = transfusion.Config {
+        repo: "cyriltovena/pulse", current: "0.1.3",
+        formula: "cyriltovena/tap/pulse", bundle_id: "dev.cyriltovena.pulse",
+        probe_formula: false
+    }
+    let .Some(session) = transfusion.Session.check(config) else { return false }
+    let slot = std.ffi.MutPtr.from_raw<transfusion.Session>(raw)
+    slot.write(session)
+    true
+}
+```
+
+In a later timer callback, read the initialized slot under the same grants.
+
+```blood
+let slot = std.ffi.MutPtr.from_raw<transfusion.Session>(raw)
+let session = slot.read()
+let snapshot = session.poll()
+```
+
+Poll while the status is `.Checking`. Use `session.cancel()` when the user
+leaves. Copies refer to the same check. A new check invalidates the old
+handle. A stale copy polls as `.Cancelled` and cannot cancel the new check.
+Capture the session value for delayed work. Reading a reused slot instead
+would select its new session. Do not retain a pointer to a local variable.
+
+Use one check at a time per process across both APIs. A start returns
+`.None` if busy, off the main thread or outside macOS. A session always
+returns `.ShowRelease`. It never installs or restarts. Set `probe_formula: false` to avoid brew commands. The [callback consumer](tests/callbacks.txt)
+and [AppKit harness](tests/callbacks.m) exercise this path.
+
+For deterministic macOS tests, substitute
+`transfusion.Session.fixture(config, 200, json)` for the start call.
+Poll and cancel as usual. Fixtures use the same release parser and the
+same session slot. They skip the network and provider probes. Use status
+0 for a network failure, 429 for rate limiting, 404 for an HTTP error or
+200 with malformed JSON for a response error.
+
+## App integration with installation support
 
 Create one updater per process. Keep it in the host's state. Use
 `provide { transfusion.Native }` in the root. Give helpers
