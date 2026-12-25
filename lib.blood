@@ -71,7 +71,7 @@ pub fn release_url(repo: str, tag: str) -> Option<str> {
 }
 
 @derive(Copy)
-pub enum Formula { Ready, Pinned, Unavailable }
+pub enum Formula { Ready, Pinned, Unavailable, InspectionFailed }
 
 @derive(Copy)
 pub enum Installation { Direct, Homebrew(Formula), Unknown }
@@ -85,6 +85,7 @@ pub fn action(installation: Installation, busy: bool) -> Action {
         .Unknown => .ShowRelease
         .Homebrew(.Pinned) => .ShowRelease
         .Homebrew(.Unavailable) => .ShowRelease
+        .Homebrew(.InspectionFailed) => .ShowRelease
         _ if busy => .Defer
         .Direct => .AskSparkle
         .Homebrew(.Ready) => .UpgradeFormula

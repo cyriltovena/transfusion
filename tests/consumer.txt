@@ -14,7 +14,16 @@ pub fn main() {
         } else {
             assert initial.status is .Failed(.Unsupported)
         }
-        assert !u.install(false) && !u.restart(false)
+        assert !u.install(false)
+        match u.restart(false) {
+            .Homebrew(q) => {
+                assert !q.finish(false)
+                assert false
+            }
+            .Failed(.Configuration) => { assert std.os.target() == .MacOs }
+            .Failed(.Unsupported) => { assert std.os.target() != .MacOs }
+            _ => { assert false }
+        }
         assert transfusion.release_url("owner/repo", "v2.0.0") is .Some(_)
     }
 }

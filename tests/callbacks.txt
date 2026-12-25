@@ -83,19 +83,32 @@ pub fn owner(raw: u64) -> bool {
 }
 
 @c_fn("fixture_step")
-pub fn step(raw: u64, phase: u8) -> bool {
+pub fn step(raw: u64, quit_raw: u64, phase: u8) -> bool {
     provide { std.Unsafe, transfusion.Native } {
         let slot = std.ffi.MutPtr.from_raw<transfusion.Updater>(raw)
         let u = slot.read()
+        let quit = std.ffi.MutPtr.from_raw<transfusion.QuitRequest>(quit_raw)
         let policy = transfusion.Policy { busy: false }
         match phase {
             0 => u.cancel() && u.poll(policy).status is .Cancelled && u.check()
             1 => u.poll(policy).action is .UpgradeFormula && !u.install(true)
             2 => u.install(false) && !u.cancel()
             3 => u.poll(policy).progress is .Some(50)
-            4 => u.poll(policy).status is .RestartRequired && !u.restart(true)
-            5 => u.restart(false) && !u.restart(false)
-            6 => u.poll(policy).status is .Restarting
+            4 => u.poll(policy).status is .RestartRequired && u.restart(true) is .Vetoed
+            5 => {
+                let .Homebrew(q) = u.restart(false) else { return false }
+                quit.write(q)
+                u.restart(false) is .NotReady
+            }
+            6 => !quit.read().finish(false) && u.poll(policy).status is .RestartRequired
+            7 => {
+                let .Homebrew(q) = u.restart(false) else { return false }
+                if quit.read().finish(true) { return false }
+                quit.write(q)
+                true
+            }
+            8 => quit.read().finish(true) && !quit.read().finish(true)
+            9 => u.poll(policy).status is .Restarting
             _ => false
         }
     }

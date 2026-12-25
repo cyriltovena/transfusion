@@ -6,13 +6,14 @@ extern uint8_t fixture_poll(uint64_t slot);
 extern bool fixture_cancel(uint64_t slot);
 
 extern bool fixture_owner(uint64_t slot);
-extern bool fixture_step(uint64_t slot, uint8_t phase);
+extern bool fixture_step(uint64_t slot, uint64_t quit, uint8_t phase);
 
 // Each selector returns to the real AppKit event loop. Only the opaque
 // one-word handle survives across calls, even when the host copies its ivar.
 @interface CallbackFixture : NSObject {
     uint64_t active;
     uint64_t stale;
+    uint64_t quit;
     uint8_t phase;
     BOOL live;
     BOOL passed;
@@ -56,8 +57,8 @@ extern bool fixture_step(uint64_t slot, uint8_t phase);
 }
 - (void)stepUpdater {
     uint64_t copy = active;
-    if (!fixture_step((uintptr_t)&copy, phase)) return [self finish:NO];
-    if (++phase == 7) return [self finish:YES];
+    if (!fixture_step((uintptr_t)&copy, (uintptr_t)&quit, phase)) return [self finish:NO];
+    if (++phase == 10) return [self finish:YES];
     [self performSelector:@selector(stepUpdater) withObject:nil afterDelay:0];
 }
 - (void)timeout { [self finish:NO]; }

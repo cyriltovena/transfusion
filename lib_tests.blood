@@ -57,12 +57,12 @@ test "the updater defaults to manual checks and blocks unsolicited installs" {
         assert snapshot.release is .None
         assert snapshot.installation is .Unknown
         assert snapshot.progress is .None
-        assert !u.install(false) && !u.restart(false)
-        assert !u.install(true) && !u.restart(true)
+        assert !u.install(false)
+        assert !u.install(true) && u.restart(true) is .Vetoed
         if std.os.target() == .MacOs {
-            assert snapshot.status is .Idle
+            assert snapshot.status is .Idle && u.restart(false) is .NotReady
         } else {
-            assert snapshot.status is .Failed(.Unsupported)
+            assert snapshot.status is .Failed(.Unsupported) && u.restart(false) is .Failed(.Unsupported)
         }
     }
 }
@@ -147,9 +147,20 @@ test "copies share manual checks, vetoes and a single simulated Homebrew handoff
         assert during.status is .Installing && during.progress is .Some(50)
         assert during.release is .Some(r) && r.tag == "v2.0.0"
         assert u.poll(idle).status is .RestartRequired
-        assert !u.restart(true) && !copy.check()
+        assert u.restart(true) is .Vetoed && !copy.check()
         assert copy.poll(idle).progress is .Some(100)
-        assert copy.restart(false) && !u.restart(false)
+        let .Homebrew(first) = copy.restart(false) else { assert false; return }
+        assert u.restart(false) is .NotReady
+        assert !first.finish(false) && !first.finish(true)
+        let .Homebrew(second) = u.restart(false) else { assert false; return }
+        for _i in 0..32 { assert copy.poll(Policy {}).status is .RestartRequired }
+        for _i in 0..32 { assert u.poll(idle).status is .RestartRequired }
+        let .Homebrew(third) = copy.restart(false) else { assert false; return }
+        assert u.restart(true) is .Vetoed && !third.finish(true)
+        let .Homebrew(last) = copy.restart(false) else { assert false; return }
+        assert !second.finish(true) && !first.finish(false)
+        assert last.finish(true) && !last.finish(true)
+        assert u.restart(false) is .NotReady
         assert u.poll(idle).status is .Restarting
     }
 }
@@ -172,8 +183,8 @@ test "automatic direct install respects consent and never quits" {
         assert next.poll(idle).progress is .Some(0)
         assert next.poll(Policy {}).progress is .Some(50)
         assert next.poll(idle).status is .RestartRequired
-        assert !next.restart(true) && next.poll(idle).status is .RestartRequired
-        assert !next.restart(false) && next.poll(idle).status is .Restarting
+        assert next.restart(true) is .Vetoed && next.poll(idle).status is .RestartRequired
+        assert next.restart(false) is .Sparkle && next.poll(idle).status is .Restarting
     }
 }
 
@@ -192,7 +203,7 @@ test "unverified or pinned providers never install" {
                 .Homebrew(.Pinned) => { assert snapshot.installation is .Homebrew(.Pinned) }
                 _ => { assert false }
             }
-            assert !u.install(false) && !u.restart(false)
+            assert !u.install(false) && u.restart(false) is .NotReady
         }
     }
 }
@@ -210,7 +221,7 @@ test "simulated failures keep release metadata and permit a manual retry" {
                 .InstallFailure => { assert end.status is .Failed(.Upgrade) }
                 .SignatureFailure => { assert end.status is .Failed(.Signature) }
                 .RestartFailure => {
-                    assert end.status is .RestartRequired && !u.restart(false)
+                    assert end.status is .RestartRequired && u.restart(false) is .Failed(.Relaunch)
                     assert u.poll(idle).status is .Failed(.Relaunch)
                 }
                 .Success => { assert false }
@@ -236,6 +247,78 @@ test "offline checks use the same response validation for every attempt" {
         let current = Updater.fixture(config, Fixture { body, installation: .Homebrew(.Ready) })
         assert current.check() && current.poll(idle).status is .Current
         assert current.poll(idle).release is .Some(r) && !r.available && r.notes == "Current"
-        assert !current.install(false) && !current.restart(false)
+        assert !current.install(false) && current.restart(false) is .NotReady
+    }
+}
+
+test "opt-out cancels only a pending background check before response processing" {
+    if std.os.target() != .MacOs { return }
+    provide { Native } {
+        let u = simulated(.Homebrew(.Ready), .Success)
+        let auto = Policy { automatic: true, busy: false }
+        let idle = Policy { busy: false }
+        assert u.poll(auto).status is .Checking
+        let stopped = u.poll(idle)
+        assert stopped.status is .Cancelled && stopped.release is .None
+        assert stopped.http_status == 0 && stopped.installation is .Unknown
+        assert u.poll(auto).status is .Cancelled && !u.install(false)
+        assert u.check()
+        let manual = u.poll(idle)
+        assert manual.status is .Available && manual.action is .UpgradeFormula
+        assert u.poll(auto).status is .Available
+    }
+}
+
+test "failed inspection preserves the validated link and never starts an upgrade" {
+    if std.os.target() != .MacOs { return }
+    provide { Native } {
+        let u = simulated(.Homebrew(.InspectionFailed), .Success)
+        let auto = Policy { automatic: true, busy: false }
+        assert u.poll(auto).status is .Checking
+        let item = u.poll(auto)
+        assert item.status is .Available && item.installation is .Homebrew(.InspectionFailed)
+        assert item.release is .Some(r) && release_url("owner/repo", r.tag) is .Some(url) &&
+            url == "https://github.com/owner/repo/releases/tag/v2.0.0"
+        assert item.action is .ShowRelease && !u.install(false)
+        assert u.poll(auto).action is .ShowRelease
+    }
+}
+
+test "Homebrew only attempts relaunch on final approval" {
+    if std.os.target() != .MacOs { return }
+    provide { Native } {
+        let u = simulated(.Homebrew(.Ready), .RestartFailure)
+        let idle = Policy { busy: false }
+        assert u.check() && u.poll(idle).action is .UpgradeFormula && u.install(false)
+        assert u.poll(idle).status is .Installing
+        assert u.poll(idle).status is .RestartRequired
+        let .Homebrew(first) = u.restart(false) else { assert false; return }
+        assert !first.finish(false) && u.poll(idle).status is .RestartRequired
+        let .Homebrew(next) = u.restart(false) else { assert false; return }
+        assert !next.finish(true) && !next.finish(true)
+        assert u.poll(idle).status is .Failed(.Relaunch)
+    }
+}
+
+test "retry delays apply only to the rate limited check and never trigger a retry" {
+    if std.os.target() != .MacOs { return }
+    provide { Native } {
+        let c = Config { repo: "owner/repo", current: "1.0.0" }
+        for seconds in [60u64, 300u64, 86400u64, 86401u64, 0u64] {
+            let u = Updater.fixture(c, Fixture { body: "", http_status: 429, retry_after_seconds: seconds })
+            assert u.check()
+            let snapshot = u.poll(Policy {})
+            assert snapshot.status is .Failed(.RateLimit) && snapshot.http_status == 429
+            if seconds > 0 && seconds <= 86400 {
+                assert snapshot.retry_after_seconds is .Some(n) && n == seconds
+            } else {
+                assert snapshot.retry_after_seconds is .None
+            }
+            assert u.poll(Policy { automatic: true }).status is .Failed(.RateLimit)
+        }
+        let other = Updater.fixture(c, Fixture { body: "", http_status: 503, retry_after_seconds: 60 })
+        assert other.check() && other.poll(Policy {}).retry_after_seconds is .None
+        let .Some(s) = Session.fixture(c, 429, "") else { assert false; return }
+        assert s.poll().retry_after_seconds is .None
     }
 }

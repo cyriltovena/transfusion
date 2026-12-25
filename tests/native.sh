@@ -54,6 +54,11 @@ PLIST
         fi
     done
 done
+# The first host vetoes and exits normally. It must leave no helper behind.
+mkdir "$tmp/veto"
+cp -R "$tmp/opt" "$tmp/veto/opt"
+printf '#!/bin/sh\ntouch "%s/vetoed-relaunch"\n' "$tmp" > "$tmp/veto/opt/homebrew/Cellar/leech/2.0.0/bin/leech"
+"$tmp/test" "$tmp/veto" veto
 "$tmp/test" "$tmp"
 for i in {1..30}; do
     if [[ -f $tmp/relaunched ]]; then break; fi
@@ -73,10 +78,18 @@ set -eu
 cd "$(dirname "$0")/.."
 case "$*" in
     "info --json=v2 --cask cyriltovena/tap/cyriltovena-pulse")
+        if [ -f untrusted ]; then
+            echo "Refusing to load cask cyriltovena-pulse from untrusted tap cyriltovena/tap." >&2
+            exit 1
+        fi
+        if [ -f failed ]; then exit 1; fi
+        if [ -f empty ]; then exit 0; fi
+        if [ -f malformed ]; then echo '{'; exit 0; fi
+        if [ -f incomplete ]; then echo '{"casks":[{}]}'; exit 0; fi
         echo '{"casks":[{"full_token":"cyriltovena/tap/cyriltovena-pulse","installed":"1.0.0","version":"2.0.0","outdated":true,"pinned":false}]}'
         exit 0 ;;
     init) version=1.0.0 ;;
-    "upgrade --cask cyriltovena/tap/cyriltovena-pulse") version=2.0.0 ;;
+    "upgrade --cask cyriltovena/tap/cyriltovena-pulse") touch upgraded; version=2.0.0 ;;
     *) exit 2 ;;
 esac
 root=Caskroom/cyriltovena-pulse
@@ -96,5 +109,7 @@ SH
 chmod +x "$prefix/bin/brew"
 "$prefix/bin/brew" init
 cp -R "$prefix/Apps" "$prefix/Copy"
-"$tmp/casks" "$prefix"
+"$tmp/casks" "$prefix" 2>"$tmp/cask-stderr" || { cat "$tmp/cask-stderr" >&2; exit 1; }
+if grep -q 'Refusing to load cask' "$tmp/cask-stderr"; then exit 1; fi
+test ! -e "$tmp/vetoed-relaunch"
 echo "Cask fixtures passed"

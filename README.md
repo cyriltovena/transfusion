@@ -1,13 +1,13 @@
 # Transfusion
 
 A shared updater for [Blood](https://blood-lang.org/) apps. MIT. Preview
-`v0.1.0-alpha.6`, tested with Blood 0.0.23. The host owns the changelog,
+`v0.1.0-alpha.7`, tested with Blood 0.0.23. The host owns the changelog,
 the automatic update preference and the decision to quit.
 
 ## Install or upgrade
 
 ```sh
-blood pkg add github:cyriltovena/transfusion@v0.1.0-alpha.6 --allow-ffi
+blood pkg add github:cyriltovena/transfusion@v0.1.0-alpha.7 --allow-ffi
 ```
 
 For an existing dependency, change its Git tag and add `allow_ffi: true` on
@@ -89,10 +89,15 @@ same session slot. They skip the network and provider probes. Use status
 
 ## App integration with installation support
 
-**Migration from alpha.4**. Construct one `Updater` on the main thread.
-`Updater.new` now needs `transfusion.Native`. Use `provide { transfusion.Native }`
+**Migration from alpha.6**. Replace the boolean `restart` branch with a
+match on [the restart decision](#restart-and-final-quit). Add
+`.Homebrew(.InspectionFailed)` to exhaustive installation matches. Both
+`Updater` and `Session` expose optional `Snapshot.retry_after_seconds`.
+Pass the current opt-in to every updater poll, including the first poll
+after opt-out. Remove any host flag used only to cancel background checks.
+
+Construct one `Updater` on the main thread. Use `provide { transfusion.Native }`
 in the root or callback and `needs { transfusion.Native }` in helpers.
-Read-only `Session` callers need no changes.
 
 `Updater` is an opaque one-word `@repr(C) @derive(Copy)` value. Keep it in
 a Blood state record, an aligned AppKit ivar or a main-thread block.
@@ -145,8 +150,12 @@ if snapshot.release is .Some(release) {
   only after explicit consent. Poll periodically even when idle in this
   mode. The first poll starts a check. Further automatic checks run at most
   once per 24 hours of uptime in this process. Manual checks reset the timer.
-  Automatic checks start eligible installs only while idle. Opting out stops
-  future automatic work. An install already in progress continues.
+  Automatic checks start eligible installs only while idle. On opt-out,
+  poll immediately with `automatic: false`. Transfusion cancels an in-flight
+  automatic check, including a queued response or provider probe. It preserves
+  manual checks, completed releases and installations in progress. At most one
+  background inspection runs at a time. An active `brew info` can finish,
+  but its cancelled result cannot authorize an install.
 - Read `snapshot.status`, `release`, `installation`, `action`, `progress`
   (optional percent per phase) and `http_status` (zero without a response).
   `.Current` means no newer stable release. `.Available` can still be manual
@@ -156,18 +165,45 @@ if snapshot.release is .Some(release) {
 - Use `install(busy)` for a manual install after `.UpgradeFormula` or
   `.AskSparkle`. It returns true when work starts. `.ShowRelease` permits
   display only. `.Defer` means wait. Neither grants permission to restart.
-- At `.RestartRequired`, save work and check the host veto again. Call
-  `restart(busy)` with the **current** veto. True means Homebrew has a
-  relaunch helper ready and the host must exit normally now. False means
-  **do not exit yourself**. Sparkle sends its own quit event after approval.
-  Keep the host's normal termination veto active. Never force quit.
-  `.Restarting` means handoff began. Busy vetoes keep the request pending.
-  Sparkle can finish a prepared update on a later voluntary quit.
 
-### Blood UI quit event
+### Restart and final quit
 
-For direct apps, `restart(false)` returns false even when Sparkle accepts
-the handoff. Check for `.Restarting` and continue to pump the host loop.
+Call `restart(busy)` only for an explicit restart at `.RestartRequired`.
+Pass the host's current veto. Never issue a restart from the poll timer.
+
+For example, route the decision to host callbacks.
+
+```blood
+match updates.restart(busy) {
+    .Homebrew(request) => ask_host_to_quit(request)
+    .Sparkle => wait_for_sparkle_quit()
+    .Vetoed => keep_open()
+    .NotReady => refresh_status()
+    .Failed(error) => show_error(error)
+}
+```
+
+**Homebrew**. The first call leaves the status at `.RestartRequired`.
+It starts no helper. Keep the one-word, copyable `QuitRequest` with that
+specific quit attempt. Recheck the veto after capture, document and other
+host callbacks. Consume the request once and clear the stored value.
+
+- If the host cancels or refuses the quit, call `request.finish(false)`.
+  A busy poll or `restart(true)` also invalidates the request. A fresh
+  explicit restart is possible. Old copies cannot approve a later request.
+- **Call `request.finish(true)` only after all vetoes, at final exit.**
+  For AppKit use the matching [`applicationWillTerminate:`](https://developer.apple.com/documentation/AppKit/NSApplicationDelegate/applicationWillTerminate%28_%3A%29) callback. For a
+  host-owned loop use its final teardown path. Never approve in the button
+  handler, before a cancellable `terminate:`, or on an unrelated quit.
+  Transfusion rechecks the target and starts the helper only here.
+  True means the helper started. Exit normally and promptly. A stale
+  request returns false. A launch failure sets `.Failed(.Relaunch)`.
+  If the host cannot identify a final quit, leave restart manual.
+- No timer retries a veto. The [AppKit test](tests/callbacks.txt) passes
+  the request between callbacks and exercises veto, retry and stale copies.
+
+**Direct apps**. `.Sparkle` means the driver accepted the handoff.
+Keep the normal host termination veto active and pump the event loop.
 Blood 0.0.23 returns `NSTerminateCancel` for a live window and queues
 `EV_QUIT(UI_QUIT_APP)`. Check the veto again on that event. If safe,
 perform normal loop teardown and exit. If busy, keep the app open.
@@ -191,16 +227,18 @@ let updates = transfusion.Updater.fixture(config, transfusion.Fixture {
   Or start with `poll(Policy { automatic: true })` for `.Checking`. The next
   poll delivers the response. The fixture clock never advances to another day.
   Manual retries reuse the same input. Set `http_status` to 0 for network
-  failure or 429 for rate limit. The default is 200.
-- Use `.Unknown` (default), `.Homebrew(.Pinned)` or `.Homebrew(.Unavailable)`
-  for display only. Use `.Homebrew(.Ready)` or `.Direct` to test installs.
+  failure or 429 for rate limit. Set `retry_after_seconds: 60` for a test
+  delay. The default HTTP status is 200.
+- Use `.Unknown` (default), `.Homebrew(.Pinned)`, `.Homebrew(.InspectionFailed)`
+  or `.Homebrew(.Unavailable)` for display only. Use `.Homebrew(.Ready)` or
+  `.Direct` to test installs.
   An automatic install waits while busy. Pass the current consent on every poll.
 - Installation starts at 0 percent. The next poll reports 50 percent,
   then `.RestartRequired` at 100 percent. Set `outcome` to `.InstallFailure`,
   `.SignatureFailure` or `.RestartFailure` to test errors. The default is
-  `.Success`. A busy veto leaves the restart pending.
-- Successful handoff sets `.Restarting` and returns true for Homebrew or
-  false for direct apps. The fixture sends no quit event. It never uses
+  `.Success`. A veto leaves the status at `.RestartRequired`.
+- A successful `request.finish(true)` or `.Sparkle` sets `.Restarting`.
+  The fixture sends no quit event. It never uses
   the network, probes, commands, install UI, Sparkle or a relaunch helper.
   Test the host's final quit decision separately.
 
@@ -214,6 +252,23 @@ asset URLs enter the installer. Linux and Windows have no native installer
 or network client here. They return `.Failed(.Unsupported)` and can use
 the pure API. The package still needs its FFI grant.
 
+On `.Failed(.RateLimit)`, `retry_after_seconds` is a delay measured at
+response receipt. It stays constant across polls. Each new check clears it.
+Transfusion accepts positive delays up to 24 hours. It reads `Retry-After`
+as seconds or an HTTP date in IMF-fixdate format. Without that field, it
+uses `X-RateLimit-Reset` in UTC epoch seconds unless the response indicates
+remaining quota. Missing, malformed, past or excessive values give `.None`.
+No retry is scheduled. See [GitHub rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)
+and [HTTP Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3).
+
+- **Homebrew inspection**. A failed command, invalid reply or mismatched
+  identity returns `.Homebrew(.InspectionFailed)`. Keep the release link.
+  Use wording such as “Could not check Homebrew.” The library discards
+  stderr and never changes tap trust. A valid probe without a matching
+  update, or a skipped probe, returns `.Homebrew(.Unavailable)`. Both
+  states permit display only. For a cask, inspect the exact qualified
+  token with the matching prefix's `brew info --json=v2 --cask owner/tap/owner-name`.
+  Review any trust issue separately. A failed probe alone cannot identify its cause.
 - **Homebrew formulae** support standard Intel and Apple Silicon prefixes, selected
   from the resolved process path. The current Cellar version, opt link,
   tap receipt, executable and applicable bundle ID must agree. Supported

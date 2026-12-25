@@ -3,7 +3,7 @@
 #import <sys/stat.h>
 
 typedef NS_ENUM(uint64_t, TFSource) {
-    TFUnknown, TFUnavailable, TFPinned, TFReady, TFDirect
+    TFUnknown, TFUnavailable, TFPinned, TFReady, TFDirect, TFInspectionFailed
 };
 
 static NSString *canonical(NSString *path) {
@@ -135,15 +135,16 @@ static NSDictionary *json(NSData *data) {
     BOOL cask = self.caskExecutable != nil;
     NSArray *args = @[@"info", @"--json=v2", cask ? @"--cask" : @"--formula", self.formula];
     NSArray *rows = json([self brew:args])[cask ? @"casks" : @"formulae"];
-    if (![rows isKindOfClass:NSArray.class] || rows.count != 1) return TFUnavailable;
+    if (![rows isKindOfClass:NSArray.class] || rows.count != 1) return TFInspectionFailed;
     NSDictionary *row = dictionary(rows.firstObject);
-    if (![row[cask ? @"full_token" : @"full_name"] isEqual:self.formula] ||
-        ![row[cask ? @"installed" : @"linked_keg"] isEqual:self.version]) return TFUnavailable;
     NSString *latest = cask ? row[@"version"] : dictionary(row[@"versions"])[@"stable"];
-    if ([row[@"pinned"] isEqual:@YES]) return TFPinned;
-    if (row[@"pinned"] != (__bridge id)kCFBooleanFalse || row[@"outdated"] != (__bridge id)kCFBooleanTrue ||
-        ![latest isEqual:next]) return TFUnavailable;
-    return TFReady;
+    if (![row[cask ? @"full_token" : @"full_name"] isEqual:self.formula] ||
+        ![row[cask ? @"installed" : @"linked_keg"] isEqual:self.version]) return TFInspectionFailed;
+    if (row[@"pinned"] == (__bridge id)kCFBooleanTrue) return TFPinned;
+    if (row[@"pinned"] != (__bridge id)kCFBooleanFalse ||
+        (row[@"outdated"] != (__bridge id)kCFBooleanTrue && row[@"outdated"] != (__bridge id)kCFBooleanFalse) ||
+        ![latest isKindOfClass:NSString.class] || !latest.length) return TFInspectionFailed;
+    return [row[@"outdated"] boolValue] && [latest isEqual:next] ? TFReady : TFUnavailable;
 }
 
 - (NSString *)upgrade:(NSString *)next {

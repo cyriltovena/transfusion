@@ -29,12 +29,14 @@ pub struct Snapshot {
     /// Percent of the current phase. None means indeterminate.
     pub progress: Option<u64>
     pub http_status: u64
+    /// Server delay in seconds at receipt. Repeated polls return the same value.
+    pub retry_after_seconds: Option<u64> = .None
 }
 
 pub extern service Native {
     priv fn create(config: [u8]) -> u64 = "tf_create"
-    priv fn automatic(id: u64, enabled: bool) -> bool = "tf_automatic"
-    priv fn simulate(config: [u8], http: u64, body: [u8], source: u64, failure: u64) -> u64 = "tf_simulate"
+    priv fn automatic(id: u64, enabled: bool, busy: bool) -> bool = "tf_automatic"
+    priv fn simulate(config: [u8], http: u64, body: [u8], source: u64, failure: u64, retry: u64) -> u64 = "tf_simulate"
     priv fn check(config: [u8]) -> u64 = "tf_check"
     priv fn start(id: u64) -> bool = "tf_start"
     priv fn fixture(config: [u8], http: u64, body: [u8]) -> u64 = "tf_fixture"
@@ -42,12 +44,14 @@ pub extern service Native {
     priv fn state(id: u64) -> u64 = "tf_state"
     priv fn source(id: u64) -> u64 = "tf_source"
     priv fn progress(id: u64) -> u64 = "tf_progress"
+    priv fn retry_after(id: u64) -> u64 = "tf_retry_after"
     priv fn http(id: u64) -> u64 = "tf_http"
     priv fn size(id: u64, installed: bool) -> u64 = "tf_size"
     priv fn read(id: u64, installed: bool, mut out: [u8]) -> bool = "tf_read"
     priv fn resolve(id: u64, target: [u8], valid: bool, cache: [u8]) = "tf_resolve"
     priv fn install(id: u64) -> bool = "tf_install"
-    priv fn restart(id: u64) -> bool = "tf_restart"
+    priv fn restart(id: u64, busy: bool) -> u64 = "tf_restart"
+    priv fn finish_quit(request: u64, approved: bool) -> bool = "tf_finish_quit"
 }
 
 /// One main-thread owner. Copies refer to the same current check and install.
@@ -69,6 +73,7 @@ pub struct Fixture {
     pub body: str
     pub installation: Installation = .Unknown
     pub http_status: u64 = 200
+    pub retry_after_seconds: u64 = 0
     pub outcome: Outcome = .Success
 }
 
@@ -79,6 +84,7 @@ pub fn Updater.fixture(config: Config, fixture: Fixture) -> Updater needs { Nati
         .Homebrew(.Pinned) => 2
         .Homebrew(.Ready) => 3
         .Direct => 4
+        .Homebrew(.InspectionFailed) => 5
     }
     let failure: u64 = match fixture.outcome {
         .Success => 0
@@ -86,7 +92,9 @@ pub fn Updater.fixture(config: Config, fixture: Fixture) -> Updater needs { Nati
         .SignatureFailure => 17
         .RestartFailure => 18
     }
-    let token = Native.simulate(std.json.encode(config), fixture.http_status, fixture.body, source, failure)
+    let token = Native.simulate(
+        std.json.encode(config), fixture.http_status, fixture.body, source, failure, fixture.retry_after_seconds
+    )
     Updater { token }
 }
 
@@ -169,12 +177,18 @@ priv fn poll_release(id: u64) -> Option<Release> needs { Native } {
     cached_release(id)
 }
 
+priv fn retry_after(id: u64) -> Option<u64> needs { Native } {
+    let delay = Native.retry_after(id)
+    if delay == 0 { return .None }
+    .Some(delay)
+}
+
 pub fn Session.poll(s: Session) -> Snapshot needs { Native } {
     let id = s.token
     let release = poll_release(id)
     Snapshot {
         status: status(Native.state(id)), release, installation: installation(Native.source(id)),
-        action: .ShowRelease, progress: .None, http_status: Native.http(id)
+        action: .ShowRelease, progress: .None, http_status: Native.http(id), retry_after_seconds: retry_after(id)
     }
 }
 
@@ -207,6 +221,7 @@ priv fn installation(code: u64) -> Installation {
         2 => .Homebrew(.Pinned)
         3 => .Homebrew(.Ready)
         4 => .Direct
+        5 => .Homebrew(.InspectionFailed)
         _ => .Unknown
     }
 }
@@ -222,7 +237,7 @@ pub struct Policy {
 pub fn Updater.poll(u: Updater, policy: Policy) -> Snapshot needs { Native } {
     let busy = policy.busy
     let id = u.token
-    let automatic = Native.automatic(id, policy.automatic)
+    let automatic = Native.automatic(id, policy.automatic, busy)
     let release = poll_release(id)
     let source = installation(Native.source(id))
     let state = status(Native.state(id))
@@ -235,7 +250,7 @@ pub fn Updater.poll(u: Updater, policy: Policy) -> Snapshot needs { Native } {
     Snapshot {
         status: status(Native.state(id)), release, installation: source,
         action: if Native.state(id) == 3 { offer } else { .ShowRelease },
-        progress, http_status: Native.http(id)
+        progress, http_status: Native.http(id), retry_after_seconds: retry_after(id)
     }
 }
 
@@ -243,7 +258,28 @@ pub fn Updater.install(u: Updater, busy: bool) -> bool needs { Native } {
     !busy && Native.install(u.token)
 }
 
-/// True means the host must now exit cleanly for Homebrew. Sparkle manages its own quit.
-pub fn Updater.restart(u: Updater, busy: bool) -> bool needs { Native } {
-    !busy && Native.restart(u.token)
+/// A Homebrew request belongs to one quit attempt. Copies share its single use.
+@repr(C)
+@derive(Copy)
+pub struct QuitRequest {
+    priv token: u64
+}
+
+@derive(Copy)
+pub enum Restart { NotReady, Vetoed, Homebrew(QuitRequest), Sparkle, Failed(Error) }
+
+/// Request a restart. Homebrew waits for a separate final exit decision.
+pub fn Updater.restart(u: Updater, busy: bool) -> Restart needs { Native } {
+    let result = Native.restart(u.token, busy)
+    if busy { return .Vetoed }
+    if result == 1 { return .Sparkle }
+    if result > 1 { return .Homebrew(QuitRequest { token: result }) }
+    if status(Native.state(u.token)) is .Failed(error) { return .Failed(error) }
+    .NotReady
+}
+
+/// Pass false on veto. Pass true only when exit is final, after all vetoes.
+/// True means the relaunch helper started (or the fixture simulated success).
+pub fn QuitRequest.finish(q: QuitRequest, approved: bool) -> bool needs { Native } {
+    Native.finish_quit(q.token, approved)
 }

@@ -14,7 +14,7 @@ pub fn main() {
         let policy = transfusion.Policy {}
         let started = u.poll(transfusion.Policy { automatic: true })
         assert started.status is .Checking
-        assert u.cancel()
+        assert u.poll(policy).status is .Cancelled
         assert u.poll(transfusion.Policy { automatic: true }).status is .Cancelled
         assert u.poll(policy).status is .Cancelled
         assert u.check()
@@ -27,7 +27,7 @@ pub fn main() {
             assert snapshot.http_status == 200
             assert snapshot.release is .Some(r) && r.available && r.tag.starts_with("v")
             assert snapshot.installation is .Unknown && snapshot.action is .ShowRelease
-            assert !u.install(false) && !u.restart(false)
+            assert !u.install(false) && u.restart(false) is .NotReady
             return
         }
         assert false

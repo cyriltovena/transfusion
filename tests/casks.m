@@ -21,6 +21,14 @@ int main(int argc, char **argv) {
         assert([keg probe:@"2.0.0"] == TFReady);
         NSString *pin = [prefix stringByAppendingString:@"/var/homebrew/pinned_casks/cyriltovena-pulse"];
         NSFileManager *fm = NSFileManager.defaultManager;
+        for (NSString *mode in @[@"untrusted", @"failed", @"empty", @"malformed", @"incomplete"]) {
+            NSString *flag = [prefix stringByAppendingPathComponent:mode];
+            assert([fm createFileAtPath:flag contents:nil attributes:nil]);
+            assert([keg probe:@"2.0.0"] == TFInspectionFailed);
+            assert(![keg upgrade:@"2.0.0"]);
+            assert(![fm fileExistsAtPath:[prefix stringByAppendingString:@"/upgraded"]]);
+            assert([fm removeItemAtPath:flag error:nil]);
+        }
         assert([fm createSymbolicLinkAtPath:pin withDestinationPath:@"missing" error:nil]);
         assert([keg probe:@"2.0.0"] == TFPinned && ![keg upgrade:@"2.0.0"]);
         assert([fm removeItemAtPath:pin error:nil]);
