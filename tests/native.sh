@@ -54,11 +54,6 @@ PLIST
         fi
     done
 done
-# The first host vetoes and exits normally. It must leave no helper behind.
-mkdir "$tmp/veto"
-cp -R "$tmp/opt" "$tmp/veto/opt"
-printf '#!/bin/sh\ntouch "%s/vetoed-relaunch"\n' "$tmp" > "$tmp/veto/opt/homebrew/Cellar/leech/2.0.0/bin/leech"
-"$tmp/test" "$tmp/veto" veto
 "$tmp/test" "$tmp"
 for i in {1..30}; do
     if [[ -f $tmp/relaunched ]]; then break; fi
@@ -118,7 +113,6 @@ chmod +x "$prefix/bin/brew"
 cp -R "$prefix/Apps" "$prefix/Copy"
 "$tmp/casks" "$prefix" 2>"$tmp/cask-stderr" || { cat "$tmp/cask-stderr" >&2; exit 1; }
 if grep -q 'Refusing to load cask' "$tmp/cask-stderr"; then exit 1; fi
-test ! -e "$tmp/vetoed-relaunch"
 echo "Cask fixtures passed"
 
 # Exercise the real asynchronous bridge. Only the executable, prefixes and
@@ -136,10 +130,17 @@ a = s.index("- (void)fetch {")
 b = s.index("- (void)URLSession:", a)
 s = s[:a] + r'''
 - (void)fetch {
+    if (atoi(getenv("TEST_MODE")) == 4) {
+        NSURL *url = [NSURL URLWithString:self.config[@"url"]];
+        NSHTTPURLResponse *http = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:429
+            HTTPVersion:@"HTTP/1.1" headerFields:@{@"Retry-After":@"300"}];
+        [self complete:http expected:url error:nil];
+        return;
+    }
     NSString *json = @"{\"tag_name\":\"v2.0.0\",\"draft\":false,\"prerelease\":false,\"body\":null}";
-    self.http = 200;
+    self->flow.http = 200;
     self.data = [[json dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
-    self.state = TFResponse;
+    self->flow.code = TFResponse;
 }
 ''' + s[b:]
 assert s.count('NSString *exe = runningExecutable();') == 1
@@ -148,6 +149,9 @@ s = s.replace('NSString *exe = runningExecutable();', '''
         NSString *prefix = canonical(@(getenv("TEST_PREFIX")));
         NSString *exe = [prefix stringByAppendingString:@"/Apps/Pulse.app/Contents/MacOS/Pulse"];''')
 s = s.replace('@[@"/opt/homebrew", @"/usr/local"]', '@[prefix]')
+# A veto through the public Blood API must never reach the real helper.
+s = s.replace('static BOOL waitForExit(NSString *path) {',
+              'static BOOL waitForExit(NSString *path) { abort();')
 path.write_text(s + '''
 void tf_test_step(void) {
     @autoreleasepool {
@@ -165,6 +169,7 @@ cp /usr/bin/true "$prefix/Apps/Pulse.app/Contents/MacOS/Pulse"
 cp "$tmp/cask/bin/brew" "$prefix/bin/brew"
 "$prefix/bin/brew" init
 export TEST_PREFIX="$prefix"
+TEST_MODE=4 "$tmp/host-test"
 TEST_MODE=0 "$tmp/host-test"
 for mode in malformed incomplete untrusted empty failed; do
     touch "$prefix/$mode"

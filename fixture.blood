@@ -17,40 +17,62 @@ pub struct Fixture {
 @repr(C)
 @derive(Copy)
 priv struct Script {
-    response: u64
-    http: u64
-    retry: u64
-    source: u64
-    installed: u64
-    restarted: u64
+    response: u64 = 0
+    http: u64 = 0
+    retry: u64 = 0
+    source: u64 = 0
+    installed: u64 = 0
+    restarted: u64 = 0
 }
 
 priv fn script(config: Config, fixture: Fixture) -> Script {
     let code = fixture.http_status
-    let response: u64 = if !valid_repo(config.repo) { 10 }
+    let response: u64 = if !valid_repo(config.repo) { CONFIGURATION }
         else if code == 0 { 11 }
         else if code < 100 || code > 599 || fixture.body.len() > 1048576 { 14 }
         else { RESPONSE }
     let installed: u64 = match fixture.outcome {
         .InstallFailure => 16
         .SignatureFailure => 17
-        _ => 5
+        _ => RESTART_REQUIRED
     }
     Script {
         response, http: if response == RESPONSE { code } else { 0 },
         retry: fixture.retry_after_seconds,
         source: if response == RESPONSE && code == 200 { source_code(fixture.installation) } else { 0 },
-        installed, restarted: if fixture.outcome is .RestartFailure { 18 } else { 6 }
+        installed, restarted: if fixture.outcome is .RestartFailure { RELAUNCH_ERROR } else { RESTARTING }
     }
 }
 
+priv fn respond(mut f: Flow) {
+    f.code = f.plan.response
+    f.http = f.plan.http
+    f.source = f.plan.source
+}
+
+priv fn advance(mut f: Flow) {
+    if f.code == CHECKING { respond(mut f) }
+    else if f.code == INSTALLING && f.percent == 0 { f.percent = 50 }
+    else if f.code == INSTALLING {
+        f.code = f.plan.installed
+        f.percent = if f.code == RESTART_REQUIRED { 100 } else { 101 }
+    }
+}
+
+priv fn offline_owner(config: Config, fixture: Fixture, immediate: bool) -> u64 needs { Native } {
+    let f = next_owner(Native.load(), true)
+    f.plan = script(config, fixture)
+    if immediate { respond(mut f) }
+    let id = open_owner(config, f)
+    if id != 0 && f.plan.http == 200 { Native.fixture(id, fixture.body) }
+    id
+}
+
 pub fn Updater.fixture(config: Config, fixture: Fixture) -> Updater needs { Native } {
-    let plan = script(config, fixture)
-    Updater { token: Native.simulate(encode_config(config), plan, fixture.body) }
+    Updater { token: offline_owner(config, fixture, false) }
 }
 
 /// Supply a deterministic HTTP result. No network, provider probe, install or restart.
 pub fn Session.fixture(config: Config, http_status: u64, body: str) -> Option<Session> needs { Native } {
-    let plan = script(config, Fixture { http_status, body: body.clone() })
-    handle(Native.fixture(encode_config(config), plan, body))
+    handle(offline_owner(config, Fixture { http_status, body: body.clone() }, true))
 }

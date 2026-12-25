@@ -53,9 +53,9 @@ static void checkDriver(id instance) {
     choice = -1;
     driver = d;
     current = [TFSession new];
-    current.token = 1;
-    current.source = TFDirect;
-    current.state = TFRestartRequired;
+    current->flow.token = 1;
+    current->flow.source = TFDirect;
+    current->flow.code = TFRestartRequired;
 #ifdef TF_BLOOD_UI
     [NSApplication sharedApplication];
     [NSApp setActivationPolicy:NSApplicationActivationPolicyProhibited];
@@ -74,7 +74,7 @@ static void checkDriver(id instance) {
 #endif
     }];
     assert(phase == TFRestartRequired && choice == -1 && ![d updaterShouldRelaunchApplication:item]);
-    assert(tf_approve_sparkle(1) == 1 && tf_state(1) == TFRestarting && !d.readyToRestart);
+    assert(tf_approve_sparkle(1) == 1 && tf_load().code == TFRestarting && !d.readyToRestart);
     assert(!tf_approve_sparkle(1));
     [d showInstallingUpdateWithApplicationTerminated:NO retryTerminatingApplication:^{ assert(false); }];
 #ifdef TF_BLOOD_UI

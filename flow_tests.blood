@@ -1,0 +1,57 @@
+namespace transfusion
+
+test "a replacement owner cannot reset the daily deadline or reuse response data" {
+    let first = attempt(Flow { token: 1 }, true, 10.0)
+    assert first.code == CHECKING && first.automatic && first.deadline == 86410.0
+    let completed = Flow { token: 1, code: RATE_LIMIT, deadline: first.deadline, delay: 60, http: 429 }
+    let replacement = next_owner(completed, false)
+    assert replacement.token == 2 && replacement.http == 0 && replacement.delay == 0
+    assert attempt(replacement, true, 86409.0).token == 0
+    assert attempt(replacement, true, 86410.0).code == CHECKING
+    let manual = attempt(completed, false, 11.0)
+    assert !manual.automatic && manual.deadline == 86411.0 && manual.delay == 0 && manual.http == 0
+    let fixture = next_owner(completed, true)
+    assert attempt(fixture, true, 12.0).deadline == first.deadline
+}
+
+test "active attempts exclude replacement and manual retries at every callback boundary" {
+    for code in [CHECKING, RESPONSE, INSPECT, INSTALLING, RECHECK, RESTART_REQUIRED, RESTARTING, UNSUPPORTED] {
+        let f = Flow { token: 7, code }
+        assert next_owner(f, false).token == 0 && next_owner(f, true).token == 0
+        assert attempt(f, false, 0.0).token == 0 && attempt(f, true, 0.0).token == 0
+    }
+    assert next_owner(Flow { token: std.u64.MAX }, false).token == 0
+}
+
+test "quit approvals cannot pass between owners or wrap around" {
+    let ready = source_code(.Homebrew(.Ready))
+    let first = Flow { token: 1, code: RESTART_REQUIRED, source: ready, offline: true }
+    let .Homebrew(old) = reserve(mut first) else { assert false; return }
+    assert reserve(mut first) is .NotReady && consume(mut first, old.token)
+    assert !consume(mut first, old.token)
+    first.code = RESTARTING
+    let second = next_owner(first, true)
+    second.code = RESTART_REQUIRED
+    second.source = ready
+    let .Homebrew(fresh) = reserve(mut second) else { assert false; return }
+    assert !consume(mut second, old.token) && consume(mut second, fresh.token)
+    second.serial = std.u64.MAX
+    assert reserve(mut second) is .Failed(.Relaunch) && second.pending == 0
+}
+
+test "a stale updater cannot revoke a replacement owner's pending restart" {
+    if std.os.target() != .MacOs { return }
+    provide { Native } {
+        let stale = simulated(.Unknown, .Success)
+        let active = simulated(.Homebrew(.Ready), .Success)
+        let idle = Policy { busy: false }
+        assert active.check() && !stale.cancel() && !stale.check()
+        assert active.poll(idle).status is .Available && active.install(false)
+        assert active.poll(idle).status is .Installing
+        assert active.poll(idle).status is .RestartRequired
+        let .Homebrew(request) = active.restart(false) else { assert false; return }
+        assert stale.poll(Policy {}).status is .Cancelled
+        assert stale.restart(true) is .Vetoed && request.finish(true)
+        assert !request.finish(true)
+    }
+}

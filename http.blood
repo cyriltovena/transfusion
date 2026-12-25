@@ -1,6 +1,14 @@
 namespace transfusion
 
-@repr(C)
+@derive(std.Json)
+priv struct HeaderFields {
+    now: u64
+    deadline: u64
+    retry: Option<str>
+    remaining: Option<str>
+    reset: Option<str>
+}
+
 @derive(Copy)
 priv struct Headers {
     now: u64 = 0
@@ -10,6 +18,28 @@ priv struct Headers {
     has_retry: bool = false
     has_remaining: bool = false
     exhausted: bool = false
+}
+
+// Only ASCII decimal seconds or Unix timestamps fit this wire format.
+priv fn decimal_header(field: Option<str>) -> u64 {
+    let .Some(text) = field else { return 0 }
+    if text.len() > 10 { return 0 }
+    let value = 0u64
+    for ch in text.chars() {
+        if ch < 48 || ch > 57 { return 0 }
+        value = value * 10 + (ch - 48).to_u64()
+    }
+    value
+}
+
+priv fn response_headers(bytes: [u8]) -> Headers {
+    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return Headers {} }
+    let h: HeaderFields = std.json.decode(text) catch { std.json.Bad { .. } => return Headers {} }
+    Headers {
+        now: h.now, deadline: h.deadline, seconds: decimal_header(h.retry), reset: decimal_header(h.reset),
+        has_retry: h.retry.is_some(), has_remaining: h.remaining.is_some(),
+        exhausted: h.remaining is .Some(n) && n == "0"
+    }
 }
 
 priv fn rate_limited(http: u64, h: Headers) -> bool {
@@ -38,4 +68,16 @@ test "classifies rate limits and uses the server clock values only at receipt" {
     assert rate_limited(403, date) && retry_delay(date) == 60
     assert retry_delay(Headers { now: 100, has_retry: true, deadline: 90 }) == 0
     assert retry_delay(Headers { now: 100, reset: 86501 }) == 0
+}
+
+test "malformed retry fields cannot enable a fallback or set an arbitrary delay" {
+    for bad in ["", "0", "-1", "+5", " 60", "60s", "1.5", "18446744073709551616", "now", "６０"] {
+        assert decimal_header(.Some(bad.clone())) == 0
+    }
+    let invalid = response_headers(r#"{"now":100,"deadline":0,"retry":"60s","reset":"300","remaining":"0"}"#)
+    assert rate_limited(403, invalid) && retry_delay(invalid) == 0
+    let reset = response_headers(r#"{"now":100,"deadline":0,"retry":null,"reset":"300","remaining":"0"}"#)
+    assert rate_limited(403, reset) && retry_delay(reset) == 200
+    let valid = response_headers(r#"{"now":100,"deadline":0,"retry":"60","reset":null,"remaining":null}"#)
+    assert rate_limited(429, valid) && retry_delay(valid) == 60
 }

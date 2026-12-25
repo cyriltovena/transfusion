@@ -34,34 +34,21 @@ pub struct Snapshot {
 }
 
 pub extern service Native {
-    priv fn create(config: [u8]) -> u64 = "tf_create"
-    priv fn due(id: u64) -> bool = "tf_due"
-    priv fn background(id: u64) -> bool = "tf_background"
-    priv fn manual(id: u64) = "tf_manual"
-    priv fn veto(id: u64) = "tf_veto"
-    priv fn tick(id: u64) = "tf_tick"
-    priv fn headers(id: u64) -> Headers = "tf_headers"
-    priv fn reject(id: u64, limited: bool, delay: u64) = "tf_reject"
-    priv fn simulate(config: [u8], script: Script, body: [u8]) -> u64 = "tf_simulate"
-    priv fn check(config: [u8]) -> u64 = "tf_check"
-    priv fn start(id: u64, automatic: bool) -> bool = "tf_start"
-    priv fn fixture(config: [u8], script: Script, body: [u8]) -> u64 = "tf_fixture"
-    priv fn cancel(id: u64) -> bool = "tf_cancel"
-    priv fn state(id: u64) -> u64 = "tf_state"
-    priv fn source(id: u64) -> u64 = "tf_source"
-    priv fn progress(id: u64) -> u64 = "tf_progress"
-    priv fn retry_after(id: u64) -> u64 = "tf_retry_after"
-    priv fn http(id: u64) -> u64 = "tf_http"
+    priv fn load() -> Flow = "tf_load"
+    priv fn store(flow: Flow) = "tf_store"
+    priv fn uptime() -> f64 = "tf_uptime"
+    priv fn begin(flow: Flow, config: [u8]) -> bool = "tf_begin"
+    priv fn check(id: u64) = "tf_check"
+    priv fn start(flow: Flow) -> bool = "tf_start"
+    priv fn fixture(id: u64, body: [u8]) = "tf_fixture"
     priv fn size(id: u64, field: u64) -> u64 = "tf_size"
     priv fn read(id: u64, field: u64, mut out: [u8]) -> bool = "tf_read"
     priv fn resolve(id: u64, target: [u8], valid: bool, cache: [u8]) = "tf_resolve"
     priv fn cask(id: u64) -> bool = "tf_cask"
-    priv fn inspected(id: u64, result: u64) = "tf_inspected"
     priv fn upgrade(id: u64, result: u64) = "tf_upgrade"
     priv fn install(id: u64) -> bool = "tf_install"
-    priv fn request_quit(id: u64) -> u64 = "tf_request_quit"
     priv fn approve_sparkle(id: u64) -> bool = "tf_approve_sparkle"
-    priv fn finish_quit(request: u64, approved: bool) -> bool = "tf_finish_quit"
+    priv fn finish_quit(id: u64) -> bool = "tf_finish_quit"
 }
 
 /// One main-thread owner. Copies refer to the same current check and install.
@@ -75,7 +62,7 @@ pub struct Updater {
 // Homebrew identities to the native filesystem and process APIs.
 @derive(std.Json)
 priv struct NativeConfig {
-    repo: str
+    url: str
     current: str
     formula: str
     cask: str
@@ -91,13 +78,14 @@ priv fn encode_config(config: Config) -> str {
     let cask = cask_name(config.formula, current)
     let formula = if cask.is_empty() { "" } else { config.formula.clone() }
     std.json.encode(NativeConfig {
-        repo: config.repo.clone(), current, formula, cask, bundle_id: config.bundle_id.clone(),
+        url: "https://api.github.com/repos/${config.repo}/releases/latest",
+        current, formula, cask, bundle_id: config.bundle_id.clone(),
         probe_formula: config.probe_formula, install_ui: config.install_ui
     })
 }
 
 pub fn Updater.new(config: Config) -> Updater needs { Native } {
-    Updater { token: Native.create(encode_config(config)) }
+    Updater { token: open_owner(config, next_owner(Native.load(), false)) }
 }
 
 priv fn source_code(source: Installation) -> u64 {
@@ -112,12 +100,12 @@ priv fn source_code(source: Installation) -> u64 {
 }
 
 pub fn Updater.check(u: Updater) -> bool needs { Native } {
-    Native.start(u.token, false)
+    start(owner(u.token), false)
 }
 
 /// Cancel a pending check. An install cannot be interrupted.
 pub fn Updater.cancel(u: Updater) -> bool needs { Native } {
-    Native.cancel(u.token)
+    cancel(owner(u.token))
 }
 
 priv fn decode_response(current: str, data: [u8]) -> Option<Option<Release>> {
@@ -158,11 +146,14 @@ priv fn handle(token: u64) -> Option<Session> {
 }
 
 pub fn Session.check(config: Config) -> Option<Session> needs { Native } {
-    handle(Native.check(encode_config(config)))
+    let f = attempt(next_owner(Native.load(), false), false, Native.uptime())
+    let id = open_owner(config, f)
+    if id != 0 { Native.check(id) }
+    handle(id)
 }
 
 pub fn Session.cancel(s: Session) -> bool needs { Native } {
-    Native.cancel(s.token)
+    cancel(owner(s.token))
 }
 
 priv fn cached_release(id: u64) -> Option<Release> needs { Native } {
@@ -173,45 +164,48 @@ priv fn cached_release(id: u64) -> Option<Release> needs { Native } {
     .Some(item)
 }
 
-// Internal results from native/driver.h. Consume each on the main thread
-// before exposing a public status, including a recheck during installation.
-priv const RESPONSE: u64 = 7
-priv const INSPECT: u64 = 20
-priv const RECHECK: u64 = 21
-
-priv fn poll_release(id: u64) -> Option<Release> needs { Native } {
-    let code = Native.state(id)
-    if code == INSPECT { Native.inspected(id, brew_result(id)) }
-    if code == RESPONSE {
-        let http = Native.http(id)
-        if http != 200 {
-            let headers = Native.headers(id)
-            let limited = rate_limited(http, headers)
-            Native.reject(id, limited, if limited { retry_delay(headers) } else { 0 })
+priv fn poll_release(f: Flow) -> Option<Release> needs { Native } {
+    let id = f.token
+    if id == 0 { return .None }
+    if f.code == INSPECT {
+        let next = f
+        next.source = brew_result(id)
+        next.code = AVAILABLE
+        Native.store(next)
+    }
+    if f.code == RESPONSE {
+        if f.http != 200 {
+            let retry = f.plan.retry
+            let headers = if f.offline { Headers { seconds: retry, has_retry: retry != 0 } }
+                else { response_headers(read_bytes(id, 6)) }
+            let limited = rate_limited(f.http, headers)
+            let next = f
+            next.code = if limited { RATE_LIMIT } else { HTTP_ERROR }
+            if limited { next.delay = retry_delay(headers) }
+            Native.store(next)
             return .None
         }
         let current = std.text.from_utf8(read_bytes(id, 1)) ?? ""
         let item = receive(id, current)
-        if Native.state(id) == 1 { return .None }
+        if owner(id).code == CHECKING { return .None }
         return item
     }
-    if code == 1 { return .None }
+    if f.code == CHECKING { return .None }
     cached_release(id)
 }
 
-priv fn retry_after(id: u64) -> Option<u64> needs { Native } {
-    let delay = Native.retry_after(id)
-    if delay == 0 { return .None }
-    .Some(delay)
+priv fn snapshot(f: Flow, move release: Option<Release>, offer: Action) -> Snapshot {
+    Snapshot {
+        status: status(f.code), release, installation: installation(f.source),
+        action: if f.code == AVAILABLE { offer } else { .ShowRelease },
+        progress: if f.percent <= 100 { .Some(f.percent) } else { .None },
+        http_status: f.http, retry_after_seconds: if f.delay == 0 { .None } else { .Some(f.delay) }
+    }
 }
 
 pub fn Session.poll(s: Session) -> Snapshot needs { Native } {
-    let id = s.token
-    let release = poll_release(id)
-    Snapshot {
-        status: status(Native.state(id)), release, installation: installation(Native.source(id)),
-        action: .ShowRelease, progress: .None, http_status: Native.http(id), retry_after_seconds: retry_after(id)
-    }
+    let release = poll_release(owner(s.token))
+    snapshot(owner(s.token), move release, .ShowRelease)
 }
 
 priv fn status(code: u64) -> Status {
@@ -256,36 +250,42 @@ pub struct Policy {
 
 // A veto invalidates any outstanding request, even after the host goes idle.
 // Revoke consent before consuming a queued response or advancing a fixture.
-priv fn apply_policy(id: u64, policy: Policy) -> bool needs { Native } {
-    if policy.busy { Native.veto(id) }
-    if !policy.automatic && Native.background(id) {
-        Native.manual(id)
-        if Native.cancel(id) { return false }
+priv fn apply_policy(id: u64, policy: Policy) needs { Native } {
+    let f = owner(id)
+    if f.token == 0 { return }
+    if policy.busy { veto(mut f) }
+    if !policy.automatic && f.automatic {
+        if cancel(f) { return }
+        f.automatic = false
+        Native.store(f)
     }
-    if policy.automatic && Native.due(id) && Native.start(id, true) { return true }
-    Native.tick(id)
-    Native.background(id)
+    if policy.automatic && start(f, true) { return }
+    if f.offline {
+        advance(mut f)
+        Native.store(f)
+    }
+    if f.code == RECHECK { Native.upgrade(id, brew_result(id)) }
 }
 
 /// Poll from the host event loop. Automatic checks and installs require explicit consent.
 /// Restart always needs a separate host decision.
 pub fn Updater.poll(u: Updater, policy: Policy) -> Snapshot needs { Native } {
-    let busy = policy.busy
     let id = u.token
-    let automatic = apply_policy(id, policy)
-    if Native.state(id) == RECHECK { Native.upgrade(id, brew_result(id)) }
-    let release = poll_release(id)
-    let source = installation(Native.source(id))
-    let state = status(Native.state(id))
-    let offer = if state is .Available { action(source, busy) } else { Action.ShowRelease }
-    if automatic && can_install(offer) { let _ = Native.install(id) }
-    let percent = Native.progress(id)
-    let progress: Option<u64> = if percent <= 100 { .Some(percent) } else { .None }
-    Snapshot {
-        status: status(Native.state(id)), release, installation: source,
-        action: if Native.state(id) == 3 { offer } else { .ShowRelease },
-        progress, http_status: Native.http(id), retry_after_seconds: retry_after(id)
-    }
+    apply_policy(id, policy)
+    let release = poll_release(owner(id))
+    let f = owner(id)
+    let offer = if f.code == AVAILABLE { action(installation(f.source), policy.busy) } else { Action.ShowRelease }
+    if f.automatic && can_install(offer) { let _ = install(f) }
+    snapshot(owner(id), move release, offer)
+}
+
+priv fn install(f: Flow) -> bool needs { Native } {
+    if !f.offline { return Native.install(f.token) }
+    let next = f
+    next.code = INSTALLING
+    next.percent = 0
+    Native.store(next)
+    true
 }
 
 priv fn can_install(offer: Action) -> bool {
@@ -293,9 +293,9 @@ priv fn can_install(offer: Action) -> bool {
 }
 
 pub fn Updater.install(u: Updater, busy: bool) -> bool needs { Native } {
-    if busy || !(status(Native.state(u.token)) is .Available) { return false }
-    let offer = action(installation(Native.source(u.token)), false)
-    can_install(offer) && Native.install(u.token)
+    let f = owner(u.token)
+    if busy || f.code != AVAILABLE { return false }
+    can_install(action(installation(f.source), false)) && install(f)
 }
 
 /// A Homebrew request belongs to one quit attempt. Copies share its single use.
@@ -310,29 +310,41 @@ pub enum Restart { NotReady, Vetoed, Homebrew(QuitRequest), Sparkle, Failed(Erro
 
 /// Request a restart. Homebrew waits for a separate final exit decision.
 pub fn Updater.restart(u: Updater, busy: bool) -> Restart needs { Native } {
+    let f = owner(u.token)
     if busy {
-        Native.veto(u.token)
+        veto(mut f)
         return .Vetoed
     }
-    let state = status(Native.state(u.token))
+    let state = status(f.code)
     if state is .Failed(e) { return .Failed(e) }
     if !(state is .RestartRequired) { return .NotReady }
-    match installation(Native.source(u.token)) {
+    match installation(f.source) {
         .Homebrew(.Ready) => {
-            let token = Native.request_quit(u.token)
-            if token != 0 { return .Homebrew(QuitRequest { token }) }
+            let result = reserve(mut f)
+            Native.store(f)
+            result
         }
         .Direct => {
-            if Native.approve_sparkle(u.token) { return .Sparkle }
+            if f.offline {
+                f.code = f.plan.restarted
+                Native.store(f)
+                if f.code == RESTARTING { return .Sparkle }
+            } else if Native.approve_sparkle(f.token) { return .Sparkle }
+            if status(owner(u.token).code) is .Failed(error) { return .Failed(error) }
+            .NotReady
         }
-        _ => { return .NotReady }
+        _ => .NotReady
     }
-    if status(Native.state(u.token)) is .Failed(error) { return .Failed(error) }
-    .NotReady
 }
 
 /// Pass false on veto. Pass true only when exit is final, after all vetoes.
 /// True means the relaunch helper started (or the fixture simulated success).
 pub fn QuitRequest.finish(q: QuitRequest, approved: bool) -> bool needs { Native } {
-    Native.finish_quit(q.token, approved)
+    let f = Native.load()
+    if !consume(mut f, q.token) { return false }
+    if approved && f.offline { f.code = f.plan.restarted }
+    Native.store(f)
+    if !approved { return false }
+    if f.offline { return f.code == RESTARTING }
+    Native.finish_quit(f.token)
 }

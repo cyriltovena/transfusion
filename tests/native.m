@@ -3,10 +3,10 @@
 
 static void spin(TFState state) {
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:20];
-    while (current.state == state && deadline.timeIntervalSinceNow > 0) {
+    while (current->flow.code == state && deadline.timeIntervalSinceNow > 0) {
         [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
     }
-    assert(current.state != state);
+    assert(current->flow.code != state);
 }
 
 @interface ReplyTask : NSObject
@@ -27,28 +27,21 @@ static void checkRetry(void) {
     for (NSNumber *delay in @[@60, @300]) {
         task.response = response(429, @{@"retry-after": delay.stringValue});
         current = [TFSession new];
-        current.token = 2;
-        current.state = TFChecking;
+        current->flow.token = 2;
+        current->flow.code = TFChecking;
         [current URLSession:NSURLSession.sharedSession task:(id)task didCompleteWithError:nil];
-        assert(tf_state(2) == TFResponse && tf_http(2) == 429);
-        assert(tf_headers(2).hasRetry && tf_headers(2).seconds == delay.unsignedLongLongValue);
-        tf_reject(2, true, tf_headers(2).seconds);
-        assert(tf_state(2) == TFRateLimit && tf_retry_after(2) == delay.unsignedLongLongValue);
-        uint64_t next = tf_create(NULL, 0);
-        assert(next && !tf_retry_after(next) && !tf_retry_after(2));
+        assert(tf_load().code == TFResponse && tf_load().http == 429);
+        assert([json(payload(2, 6))[@"retry"] isEqual:delay.stringValue]);
+        assert(!current.data);
     }
     const uint64_t now = 1700000000;
-    assert(headers(response(429, @{@"Retry-After":@"Tue, 14 Nov 2023 22:14:20 GMT"}), now).deadline == now + 60);
-    TFHeaders h = headers(response(403, @{@"X-RateLimit-Reset":@"1700000300",
-        @"X-RateLimit-Remaining":@"0"}), now);
-    assert(h.reset == now + 300 && h.exhausted && h.hasRemaining && !h.hasRetry);
-    for (NSString *bad in @[@"0", @"-1", @"60s", @"1.5", @"18446744073709551616", @"now"]) {
-        TFHeaders invalid = headers(response(429, @{@"Retry-After":bad}), now);
-        assert(invalid.hasRetry && !invalid.seconds && !invalid.deadline);
-        assert(!headers(response(429, @{@"X-RateLimit-Reset":bad}), now).reset);
-    }
+    NSData *date = headers(response(429, @{@"Retry-After":@"Tue, 14 Nov 2023 22:14:20 GMT"}), now);
+    assert([json(date)[@"deadline"] unsignedLongLongValue] == now + 60);
+    NSDictionary *h = json(headers(response(403, @{@"X-RateLimit-Reset":@"1700000300",
+        @"X-RateLimit-Remaining":@"0"}), now));
+    assert([h[@"reset"] isEqual:@"1700000300"] && [h[@"remaining"] isEqual:@"0"] && h[@"retry"] == NSNull.null);
     [current complete:response(429, @{@"Retry-After":@"60"}) expected:[NSURL URLWithString:@"https://example.org"] error:nil];
-    assert(current.state == TFBadResponse && !current.retryAfter);
+    assert(current->flow.code == TFBadResponse && !current->flow.delay);
 }
 
 static unsigned probes;
@@ -57,43 +50,54 @@ static NSBundle *countProbe(NSDictionary *config, NSString *exe) {
     return nil;
 }
 
+// Exercise native cleanup after the Blood owner revokes consent.
+static void cancelCurrent(void) {
+    TFFlow f = tf_load();
+    f.code = TFCancelled;
+    f.automatic = false;
+    f.source = TFUnknown;
+    tf_store(&f);
+}
+
 static void checkOptOut(void) {
     current = [TFSession new];
-    current.token = 3;
-    current.state = TFResponse;
-    current.automatic = YES;
+    current->flow.token = 3;
+    current->flow.code = TFResponse;
+    current->flow.automatic = YES;
     current.data = [NSMutableData dataWithLength:32];
-    assert(tf_background(3) && tf_cancel(3));
-    assert(tf_state(3) == TFCancelled && !tf_size(3, false));
+    cancelCurrent();
+    assert(tf_load().code == TFCancelled && !tf_size(3, false));
     tf_resolve(3, (const uint8_t *)"2.0.0", 5, true, NULL, 0);
-    assert(tf_state(3) == TFCancelled);
-    current.state = TFResponse;
-    assert(!tf_background(3) && tf_state(3) == TFResponse);
-    current.automatic = YES;
+    assert(tf_load().code == TFCancelled);
+    current->flow.code = TFResponse;
+    current.cancelled = NO;
+    current->flow.automatic = YES;
     current.directProbe = countProbe;
     current.config = @{};
     tf_resolve(3, (const uint8_t *)"2.0.0", 5, true, (const uint8_t *)"{}", 2);
-    assert(tf_state(3) == TFChecking && tf_size(3, false) == 2);
-    assert(tf_background(3) && tf_cancel(3) && !tf_size(3, false));
+    assert(tf_load().code == TFChecking && tf_size(3, false) == 2);
+    cancelCurrent();
+    assert(!tf_size(3, false));
     // Also cancel a check already queued behind another inspection.
     dispatch_suspend(inspectionQueue());
     TFSession *queued = [TFSession new];
-    queued.token = 4;
-    queued.state = TFChecking;
+    queued->flow.token = 4;
+    queued->flow.code = TFChecking;
     queued.config = @{};
     queued.directProbe = countProbe;
     current = queued;
     [queued detect];
-    assert(tf_cancel(4));
+    cancelCurrent();
     dispatch_resume(inspectionQueue());
     [NSRunLoop.mainRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
     dispatch_sync(inspectionQueue(), ^{});
-    assert(!probes && tf_state(4) == TFCancelled && tf_source(4) == TFUnknown);
+    assert(!probes && tf_load().code == TFCancelled && tf_load().source == TFUnknown);
     // A non-cancelled check still reaches the provider.
-    current.state = TFChecking;
+    current.cancelled = NO;
+    current->flow.code = TFChecking;
     [current detect];
     spin(TFChecking);
-    assert(probes == 1 && tf_state(4) == TFCurrent);
+    assert(probes == 1 && tf_load().code == TFCurrent);
 }
 
 static void checkHTTP(void) {
@@ -105,48 +109,49 @@ static void checkHTTP(void) {
     NSURLSession *session = NSURLSession.sharedSession;
     NSURLSessionDataTask *task = [session dataTaskWithURL:url];
     TFSession *s = [TFSession new];
-    s.state = TFChecking;
+    s->flow.code = TFChecking;
     [s URLSession:session task:task didCompleteWithError:[NSError errorWithDomain:NSURLErrorDomain code:-1001 userInfo:nil]];
-    assert(s.state == TFNetwork);
-    s.state = TFChecking;
+    assert(s->flow.code == TFNetwork);
+    s->flow.code = TFChecking;
     [s URLSession:session dataTask:task didReceiveData:[NSMutableData dataWithLength:1024 * 1024 + 1]];
-    assert(s.state == TFBadResponse);
+    assert(s->flow.code == TFBadResponse);
     __block BOOL refused = NO;
     [s URLSession:session task:task willPerformHTTPRedirection:response(302) newRequest:[NSURLRequest requestWithURL:url]
         completionHandler:^(NSURLRequest *r) { refused = r == nil; }];
     assert(refused);
     current = s;
-    s.token = 1;
-    s.state = TFChecking;
-    assert(tf_cancel(1) && !tf_cancel(1));
+    s->flow.token = 1;
+    s->flow.code = TFChecking;
+    cancelCurrent();
     [s URLSession:session task:task didCompleteWithError:nil];
-    assert(tf_state(1) == TFCancelled && !tf_install(1));
+    assert(tf_load().code == TFCancelled && !tf_install(1));
 }
 
 static void checkLive(void) {
-    NSData *config = [@"{\"repo\":\"cyriltovena/leech\",\"current\":\"0.0.1\"}" dataUsingEncoding:NSUTF8StringEncoding];
-    uint64_t token = tf_create(config.bytes, config.length);
-    assert(token && tf_start(token, false) && !tf_start(token, false) && !tf_due(token));
-    assert(!tf_create(config.bytes, config.length));
+    NSData *config = [@"{\"url\":\"https://api.github.com/repos/cyriltovena/leech/releases/latest\",\"current\":\"0.0.1\"}" dataUsingEncoding:NSUTF8StringEncoding];
+    uint64_t token = 5;
+    TFFlow f = {.token = token, .code = TFChecking};
+    assert(tf_begin(&f, config.bytes, config.length) && tf_start(&f));
     TFSession *old = current;
     NSURLSessionDataTask *attempt = old.request;
-    assert(tf_cancel(token) && tf_start(token, false));
-    assert(current != old && current.token == old.token);
+    cancelCurrent();
+    assert(tf_start(&f));
+    assert(current != old && current->flow.token == old->flow.token);
     [old URLSession:NSURLSession.sharedSession task:attempt didCompleteWithError:[NSError errorWithDomain:NSURLErrorDomain code:-999 userInfo:nil]];
-    assert(old.state == TFCancelled && tf_state(token) == TFChecking);
+    assert(old->flow.code == TFCancelled && tf_load().code == TFChecking);
     spin(TFChecking);
-    assert(tf_state(token) == TFResponse && tf_http(token) == 200);
+    assert(tf_load().code == TFResponse && tf_load().http == 200);
     NSMutableData *data = [NSMutableData dataWithLength:tf_size(token, false)];
     assert(tf_read(token, false, data.mutableBytes, data.length));
     assert([json(data)[@"tag_name"] hasPrefix:@"v"]);
     tf_resolve(token, (const uint8_t *)"1.0.0", 5, true, NULL, 0);
     spin(TFChecking);
-    assert(tf_state(token) == TFAvailable && tf_source(token) == TFUnknown);
-    assert(!tf_install(token) && !tf_request_quit(token));
+    assert(tf_load().code == TFAvailable && tf_load().source == TFUnknown);
+    assert(!tf_install(token) && !tf_finish_quit(token));
     NSLog(@"HTTPS %@", json(data)[@"tag_name"]);
 }
 
-static void checkKeg(NSString *prefix, NSString *name, BOOL vetoOnly) {
+static void checkKeg(NSString *prefix, NSString *name) {
     NSString *app = name.capitalizedString;
     BOOL binary = [name isEqual:@"leech"];
     NSString *relative = binary ? @"bin/leech" :
@@ -175,38 +180,32 @@ static void checkKeg(NSString *prefix, NSString *name, BOOL vetoOnly) {
     assert(![keg upgrade:@"2.0.0"]);
     assert([fm removeItemAtPath:fail error:nil]);
     current = [TFSession new];
-    current.token = 9;
+    current->flow.token = 9;
     current.directProbe = directApp;
     current.keg = keg;
     current.next = @"2.0.0";
-    current.source = TFReady;
-    current.state = TFAvailable;
-    assert(!tf_install(9) && tf_state(9) == TFAvailable);
+    current->flow.source = TFReady;
+    current->flow.code = TFAvailable;
+    assert(!tf_install(9) && tf_load().code == TFAvailable);
     current.directProbe = directInstaller;
     assert(!tf_install(8) && tf_install(9) && !tf_install(9));
     spin(TFInstalling);
-    assert(tf_state(9) == TFRecheck && !tf_cancel(9));
+    assert(tf_load().code == TFRecheck);
     assert(!tf_cask(9) && tf_size(9, 2) && tf_size(9, 3) && tf_size(9, 4) && tf_size(9, 5));
     tf_upgrade(8, TFReady);
-    assert(tf_state(9) == TFRecheck);
+    assert(tf_load().code == TFRecheck);
     tf_upgrade(9, TFReady);
     tf_upgrade(9, TFUnavailable);
     spin(TFInstalling);
-    assert(tf_state(9) == TFRestartRequired && tf_progress(9) == 100);
+    assert(tf_load().code == TFRestartRequired && tf_load().percent == 100);
     assert([current.launchPath containsString:@"/2.0.0/"]);
-    assert(!tf_request_quit(8));
-    uint64_t rejected = tf_request_quit(9);
-    assert(rejected > 1 && !tf_request_quit(9) && tf_state(9) == TFRestartRequired);
-    assert(!tf_finish_quit(rejected, false) && !tf_finish_quit(rejected, true));
-    if (vetoOnly) return;
-    uint64_t request = tf_request_quit(9);
-    assert(request > 1 && request != rejected && !tf_finish_quit(rejected, true));
+    assert(!tf_finish_quit(8));
     if (binary) {
-        assert(tf_finish_quit(request, true) && !tf_finish_quit(request, true));
-        assert(tf_state(9) == TFRestarting && !tf_request_quit(9));
+        assert(tf_finish_quit(9) && !tf_finish_quit(9));
+        assert(tf_load().code == TFRestarting);
     } else {
         assert(([fm removeItemAtPath:[prefix stringByAppendingFormat:@"/opt/%@", name] error:nil]));
-        assert(!tf_finish_quit(request, true) && tf_state(9) == TFRelaunch);
+        assert(!tf_finish_quit(9) && tf_load().code == TFRelaunch);
     }
 }
 
@@ -217,12 +216,8 @@ static void checkDirect(void) {
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        assert(argc == 2 || argc == 3);
+        assert(argc == 2);
         NSString *root = canonical([NSString stringWithUTF8String:argv[1]]);
-        if (argc == 3) {
-            checkKeg([root stringByAppendingString:@"/opt/homebrew"], @"leech", YES);
-            return 0;
-        }
         checkHTTP();
         checkRetry();
         checkOptOut();
@@ -230,7 +225,7 @@ int main(int argc, char **argv) {
         if (getenv("TF_LIVE")) checkLive();
         for (NSString *name in @[@"pulse", @"bloodshot", @"leech"]) {
             NSString *suffix = [name isEqual:@"bloodshot"] ? @"/usr/local" : @"/opt/homebrew";
-            checkKeg([root stringByAppendingString:suffix], name, NO);
+            checkKeg([root stringByAppendingString:suffix], name);
         }
     }
 }

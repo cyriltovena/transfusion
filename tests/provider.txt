@@ -39,6 +39,13 @@ pub fn main() {
         let u = Updater.new(config)
         assert u.check()
         let first = wait_for_result(u)
+        if mode == 4 {
+            assert first.status is .Failed(.RateLimit) && first.http_status == 429
+            assert first.retry_after_seconds is .Some(300) && first.release is .None
+            assert !u.install(false) && u.check() && u.cancel()
+            assert u.poll(Policy {}).retry_after_seconds is .None
+            return
+        }
         assert first.status is .Available && first.release is .Some(r) && r.tag == "v2.0.0"
         if mode == 1 {
             assert first.installation is .Homebrew(.InspectionFailed) && !u.install(false)

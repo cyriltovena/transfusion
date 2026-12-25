@@ -35,8 +35,7 @@ for target in macos-arm64 x86_64-apple-darwin; do
     grep -q ' _tf_finish_quit$' "$tmp/symbols"
     grep -q ' _tf_approve_sparkle$' "$tmp/symbols"
     grep -q ' _tf_upgrade$' "$tmp/symbols"
-    grep -q ' _tf_request_quit$' "$tmp/symbols"
-    if grep -E ' _tf_(fixture|simulate)($|[._])' "$tmp/symbols"; then
+    if grep -E ' _tf_fixture($|[._])' "$tmp/symbols"; then
         echo "Unexpected fixture in $target Updater consumer" >&2
         exit 1
     fi
@@ -51,7 +50,7 @@ for target in macos-arm64 x86_64-apple-darwin; do
     grep -q ' _tf_check$' "$tmp/symbols"
     grep -q ' _tf_resolve$' "$tmp/symbols"
     grep -Fq '/INSTALL_RECEIPT.json' "$tmp/strings"
-    if grep -E 'TFDriver| _tf_(install|request_quit|approve_sparkle|finish_quit|upgrade|start|fixture|simulate|create|tick)$' "$tmp/symbols" ||
+    if grep -E 'TFDriver| _tf_(install|approve_sparkle|finish_quit|upgrade|start|fixture)$' "$tmp/symbols" ||
        grep -E '^upgrade:?$|Sparkle[.]framework|org[.]sparkle-project|Transfusion[.]bundle|Installing update|^/bin/sh$' "$tmp/strings"; then
         echo "Unexpected installer in $target Session consumer" >&2
         exit 1

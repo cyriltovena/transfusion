@@ -257,12 +257,17 @@ let updates = transfusion.Updater.fixture(config, transfusion.Fixture {
 
 ## Provider boundaries
 
-Blood validates repository and package names, selects the cask token,
-interprets HTTP results, compares versions and evaluates Homebrew JSON.
-It applies consent, cancellation, install and restart policy and defines
-the offline fixture outcomes. Objective-C holds shared session data across
-callbacks and handles URLSession, native files and processes, code signing,
-AppKit and Sparkle. All provider commands run off the main thread.
+Blood builds the GitHub URL, validates package names and release data,
+interprets HTTP headers, compares versions and evaluates Homebrew JSON.
+It owns the session lifecycle, the daily deadline, cancellation, consent,
+one-use quit approvals and offline test scenarios. A new owner keeps the
+deadline and quit sequence. A stale handle cannot affect a new owner.
+
+The macOS bridge keeps a value copy of the session between callbacks.
+It uses a new native object for each check so late callbacks cannot change
+a retry. Objective-C handles URLSession, HTTP dates, files and processes,
+code signatures, AppKit and Sparkle. All provider commands run off the
+main thread. Only the main thread reads or writes the session record.
 
 The macOS client uses ephemeral native HTTPS for public GitHub releases.
 It refuses redirects, mismatched URLs, non-200 responses, invalid UTF-8

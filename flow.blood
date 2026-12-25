@@ -1,0 +1,113 @@
+namespace transfusion
+
+// Shared state codes from native/driver.h. RESPONSE and INSPECT are pending
+// checks. RECHECK is already part of an install and cannot be cancelled.
+priv const CHECKING: u64 = 1
+priv const AVAILABLE: u64 = 3
+priv const INSTALLING: u64 = 4
+priv const RESTART_REQUIRED: u64 = 5
+priv const RESTARTING: u64 = 6
+priv const RESPONSE: u64 = 7
+priv const CANCELLED: u64 = 8
+priv const CONFIGURATION: u64 = 10
+priv const RATE_LIMIT: u64 = 12
+priv const HTTP_ERROR: u64 = 13
+priv const RELAUNCH_ERROR: u64 = 18
+priv const UNSUPPORTED: u64 = 19
+priv const INSPECT: u64 = 20
+priv const RECHECK: u64 = 21
+
+// A value snapshot of the main-thread owner. Keep in sync with native/control.h.
+// No Blood allocations or pointers survive a host callback.
+@repr(C)
+priv struct Flow {
+    token: u64 = 0
+    code: u64 = 0
+    source: u64 = 0
+    percent: u64 = 101
+    http: u64 = 0
+    delay: u64 = 0
+    pending: u64 = 0
+    serial: u64 = 0
+    deadline: f64 = 0.0
+    automatic: bool = false
+    offline: bool = false
+    plan: Script = Script {}
+}
+
+// The daily deadline and quit serial belong to the process. Replacing the
+// owner must neither reset the throttle nor revive an old quit request.
+priv fn occupied(f: Flow) -> bool {
+    match status(f.code) {
+        .Checking | .Installing | .RestartRequired | .Restarting | .Failed(.Unsupported) => true
+        _ => false
+    }
+}
+
+priv fn next_owner(f: Flow, offline: bool) -> Flow {
+    if occupied(f) && !(f.offline && f.code == RESTARTING) { return Flow {} }
+    if f.token == std.u64.MAX { return Flow {} }
+    Flow { token: f.token + 1, deadline: f.deadline, serial: f.serial, offline }
+}
+
+priv fn owner(id: u64) -> Flow needs { Native } {
+    let f = Native.load()
+    if f.code == UNSUPPORTED { return f }
+    if id == 0 { return Flow { code: CONFIGURATION } }
+    if f.token != id { return Flow { code: CANCELLED } }
+    f
+}
+
+priv fn open_owner(config: Config, flow: Flow) -> u64 needs { Native } {
+    if flow.token == 0 || !Native.begin(flow, encode_config(config)) { return 0 }
+    flow.token
+}
+
+priv fn attempt(f: Flow, automatic: bool, now: f64) -> Flow {
+    if f.token == 0 || occupied(f) { return Flow {} }
+    let due = if f.offline { f.code == 0 } else { now >= f.deadline }
+    if automatic && !due { return Flow {} }
+    Flow {
+        token: f.token, code: CHECKING, automatic, serial: f.serial, offline: f.offline, plan: f.plan,
+        deadline: if f.offline { f.deadline } else { now + 86400.0 }
+    }
+}
+
+priv fn start(f: Flow, automatic: bool) -> bool needs { Native } {
+    let next = attempt(f, automatic, Native.uptime())
+    next.token != 0 && Native.start(next)
+}
+
+priv fn cancel(f: Flow) -> bool needs { Native } {
+    if !(status(f.code) is .Checking) { return false }
+    let next = f
+    next.code = CANCELLED
+    next.source = 0
+    next.automatic = false
+    Native.store(next)
+    true
+}
+
+priv fn reserve(mut f: Flow) -> Restart {
+    if f.pending != 0 { return .NotReady }
+    if f.serial == std.u64.MAX {
+        f.code = RELAUNCH_ERROR
+        return .Failed(.Relaunch)
+    }
+    f.serial += 1
+    f.pending = f.serial
+    .Homebrew(QuitRequest { token: f.pending })
+}
+
+priv fn veto(mut f: Flow) needs { Native } {
+    if f.pending == 0 { return }
+    f.pending = 0
+    Native.store(f)
+}
+
+priv fn consume(mut f: Flow, request: u64) -> bool {
+    if request == 0 || f.pending != request || f.code != RESTART_REQUIRED { return false }
+    if !(installation(f.source) is .Homebrew(.Ready)) { return false }
+    f.pending = 0
+    true
+}
