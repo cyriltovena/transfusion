@@ -13,8 +13,8 @@ Package {
 }
 EOF
 cp "$root/tests/consumer.txt" main.blood
-if [ "$#" -eq 0 ]; then set -- github:cyriltovena/transfusion@v0.1.0-alpha.8; fi
-blood pkg add "$@" --allow-ffi
+if [ "$#" -eq 0 ]; then set -- "file://$root" --name transfusion --rev "$(git -C "$root" rev-parse HEAD)"; fi
+blood pkg add "$@" --allow-ffi --allow-callback tf_inspect
 cat package.blood
 blood check
 blood run
@@ -34,7 +34,6 @@ for target in macos-arm64 x86_64-apple-darwin; do
     grep -q ' _tf_install$' "$tmp/symbols"
     grep -q ' _tf_finish_quit$' "$tmp/symbols"
     grep -q ' _tf_approve_sparkle$' "$tmp/symbols"
-    grep -q ' _tf_upgrade$' "$tmp/symbols"
     if grep -E ' _tf_fixture($|[._])' "$tmp/symbols"; then
         echo "Unexpected fixture in $target Updater consumer" >&2
         exit 1
@@ -49,8 +48,9 @@ for target in macos-arm64 x86_64-apple-darwin; do
     strings -a "$tmp/session" > "$tmp/strings"
     grep -q ' _tf_check$' "$tmp/symbols"
     grep -q ' _tf_resolve$' "$tmp/symbols"
-    grep -Fq '/INSTALL_RECEIPT.json' "$tmp/strings"
-    if grep -E 'TFDriver| _tf_(install|approve_sparkle|finish_quit|upgrade|start|fixture)$' "$tmp/symbols" ||
+    grep -q ' _tf_inspect$' "$tmp/symbols"
+    grep -Fq 'INSTALL_RECEIPT.json' "$tmp/strings"
+    if grep -E 'TFDriver| _tf_(install|approve_sparkle|finish_quit|start|fixture)$' "$tmp/symbols" ||
        grep -E '^upgrade:?$|Sparkle[.]framework|org[.]sparkle-project|Transfusion[.]bundle|Installing update|^/bin/sh$' "$tmp/strings"; then
         echo "Unexpected installer in $target Session consumer" >&2
         exit 1

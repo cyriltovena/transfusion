@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 sdk=${SPARKLE_SDK:?Set SPARKLE_SDK to the Sparkle 2.11.1 distribution}
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+bash tests/inspection.sh "$tmp"
 cat > "$tmp/key.swift" <<'SWIFT'
 import CryptoKit
 import Foundation
@@ -94,7 +95,14 @@ int main(void) {
     @autoreleasepool {
         NSBundle *app = NSBundle.mainBundle;
         assert(safeFeed(app.infoDictionary) && signedBundle(app.bundlePath));
-        assert(!directInstaller(@{@"current":@"1.2.3", @"bundle_id":app.bundleIdentifier}, runningExecutable()));
+        NSDictionary *config = @{@"current":@"1.2.3", @"bundle_id":app.bundleIdentifier};
+        if (getenv("CHECK_IDENTITY")) {
+            NSString *parent = app.bundlePath.stringByDeletingLastPathComponent;
+            assert(directIdentity(config, app, runningExecutable(), parent.stringByDeletingLastPathComponent));
+            assert(!directIdentity(config, app, runningExecutable(), @"/unrelated"));
+            return 0;
+        }
+        assert(!directInstaller(config, runningExecutable()));
         NSBundle *plugin = embeddedInstaller(app);
         if (getenv("EXPECT_MISSING_DRIVER")) {
             assert(!plugin);
@@ -114,13 +122,17 @@ if [[ -n ${BLOOD_ROOT:-} ]]; then
         -framework Metal -framework QuartzCore -framework CoreText -framework ImageIO
         -framework UniformTypeIdentifiers -framework Carbon -framework CoreVideo -framework IOSurface -framework CoreGraphics)
 fi
-clang "${extra[@]}" -F"$sdk" -fno-autolink -fobjc-arc -arch arm64 -arch x86_64 -mmacosx-version-min=15.0 -framework Foundation -framework AppKit -framework Security "$tmp/fixture.m" -o "$app/Contents/MacOS/Fixture"
-python3 scripts/sparkle.py stage "$sdk" owner/sample "$app" "$tmp/direct" --public-key "$public"
+clang "${extra[@]}" -F"$sdk" -fno-autolink -fobjc-arc -arch arm64 -arch x86_64 -mmacosx-version-min=15.0 -framework Foundation -framework AppKit -framework Security "$tmp/fixture.m" "$tmp/inspect.dylib" -Wl,-rpath,@loader_path/../Frameworks -o "$app/Contents/MacOS/Fixture"
+python3 scripts/sparkle.py stage "$sdk" owner/sample "$app" "$tmp/Applications" --public-key "$public"
 test ! -e "$app/Contents/Frameworks"
 test ! -e "$app/Contents/PlugIns"
-direct="$tmp/direct/Fixture.app"
+direct="$tmp/Applications/Fixture.app"
+cp "$tmp/inspect.dylib" "$direct/Contents/Frameworks/"
 mv "$direct/Contents/PlugIns/Transfusion.bundle" "$tmp/Transfusion.bundle"
 codesign --force --sign - "$direct"
+# The inspector requires the canonical executable path. On macOS the
+# temporary directory under /var is an alias for /private/var.
+CHECK_IDENTITY=1 "$(cd "$direct" && pwd -P)/Contents/MacOS/Fixture"
 EXPECT_MISSING_DRIVER=1 "$direct/Contents/MacOS/Fixture"
 mv "$tmp/Transfusion.bundle" "$direct/Contents/PlugIns/"
 codesign --force --sign - "$direct"

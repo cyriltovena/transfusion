@@ -3,11 +3,12 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+bash tests/inspection.sh "$tmp"
 flags=(-fobjc-arc -Wall -Werror -mmacosx-version-min=15.0)
 if [[ -n ${SPARKLE_SDK:-} ]]; then
     clang "${flags[@]}" -F"$SPARKLE_SDK" -fsyntax-only native/driver.m
 fi
-clang "${flags[@]}" -arch arm64 -arch x86_64 tests/native.m -framework AppKit -framework Foundation -framework Security -o "$tmp/test"
+clang "${flags[@]}" -arch arm64 -arch x86_64 tests/native.m "$tmp/inspect.dylib" -Wl,-rpath,@loader_path -framework AppKit -framework Foundation -framework Security -o "$tmp/test"
 for name in pulse bloodshot leech; do
     prefix="$tmp/opt/homebrew"
     if [[ $name == bloodshot ]]; then prefix="$tmp/usr/local"; fi
@@ -63,7 +64,7 @@ done
 echo "Native fixtures passed"
 
 # A cask receipt names the staged path. Homebrew leaves a link there to the installed app.
-clang "${flags[@]}" -arch arm64 -arch x86_64 tests/casks.m -framework Foundation -o "$tmp/casks"
+clang "${flags[@]}" -arch arm64 -arch x86_64 tests/casks.m "$tmp/inspect.dylib" -Wl,-rpath,@loader_path -framework Foundation -o "$tmp/casks"
 prefix="$tmp/cask"
 mkdir -p "$prefix"/{Apps/Pulse.app/Contents/MacOS,bin,var/homebrew/pinned_casks}
 cp /usr/bin/true "$prefix/Apps/Pulse.app/Contents/MacOS/Pulse"
@@ -98,7 +99,7 @@ root=Caskroom/cyriltovena-pulse
 mkdir -p "$root/.metadata" "$root/$version/archive"
 ln -s "$PWD/Apps/Pulse.app" "$root/$version/archive/Pulse.app"
 cat > "$root/.metadata/INSTALL_RECEIPT.json" <<JSON
-{"source":{"tap":"cyriltovena/tap","version":"$version"},"uninstall_artifacts":[{"app":["archive/Pulse.app"]}]}
+{"source":{"tap":"cyriltovena/tap","version":"$version"},"uninstall_artifacts":[{"zap":["prefs"]},{"app":["archive/Pulse.app",{"target":"Pulse.app"}]}]}
 JSON
 cat > Apps/Pulse.app/Contents/Info.plist <<PLIST
 <plist version="1.0"><dict>

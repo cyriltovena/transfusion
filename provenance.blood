@@ -1,0 +1,192 @@
+namespace transfusion
+
+// The worker borrows these bytes for one call. No callback owns a session
+// or starts a process. Revalidate the original identity at every handoff.
+@derive(std.Json)
+priv struct Inspection {
+    prefixes: Vec<str>
+    exe: str
+    formula: str
+    cask: str
+    bundle_id: str
+    current: str
+    version: str
+}
+
+@derive(std.Json)
+priv struct Location {
+    prefix: str
+    formula: str
+    cask: bool
+    pinned: bool
+    path: str
+    brew: str
+}
+
+@derive(std.Json)
+priv struct ReceiptSource {
+    tap: str
+    version: Option<str>
+}
+
+@derive(std.Json)
+priv struct Receipt {
+    source: ReceiptSource
+}
+
+@derive(std.Json)
+priv struct Bundle {
+    identifier: str
+    version: str
+    executable: str
+}
+
+priv fn resolved(path: str) -> str needs { Native } {
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = Native.resolve_path(path, mut buf.items.slice_mut(0, buf.len()))
+    if n == 0 || n > buf.len() { return "" }
+    std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+}
+
+priv fn metadata(path: str, plist: bool) -> str needs { Native } {
+    if resolved(path) != path { return "" }
+    let capacity = 16384u64
+    let buf = Vec.filled<u8>(capacity, 0)
+    let n = Native.metadata(path, plist, mut buf.items.slice_mut(0, capacity))
+    if n == 0 || n > 2097152 { return "" }
+    if n > capacity {
+        buf = Vec.filled<u8>(n, 0)
+        if Native.metadata(path, plist, mut buf.items.slice_mut(0, n)) != n { return "" }
+    }
+    std.text.from_utf8_slice(buf.view_of()[0..n]) ?? ""
+}
+
+priv fn safe_component(part: str) -> bool {
+    !part.is_empty() && part != "." && part != ".." && !part.contains("\0")
+}
+
+priv fn app_root(exe: str) -> str {
+    if !exe.starts_with("/") { return "" }
+    let parts = exe[1..].clone().split("/")
+    let n = parts.len()
+    if n < 4 || !parts[n-4].ends_with(".app") || parts[n-3] != "Contents" || parts[n-2] != "MacOS" { return "" }
+    for part in parts {
+        if !safe_component(part) { return "" }
+    }
+    exe[0..exe.len() - parts[n-1].len() - "/Contents/MacOS/".len()].clone()
+}
+
+priv fn bundle_matches(i: Inspection, exe: str, app: str) -> bool needs { Native } {
+    if app.is_empty() || i.bundle_id.is_empty() { return false }
+    let text = metadata("$app/Contents/Info.plist", true)
+    let info: Bundle = std.json.decode(text) catch { std.json.Bad { .. } => return false }
+    info.identifier == i.bundle_id && info.version == i.version && "$app/Contents/MacOS/${info.executable}" == exe
+}
+
+priv fn staged_path(path: str, app: str) -> bool {
+    let parts = path.split("/")
+    for part in parts {
+        if !safe_component(part) { return false }
+    }
+    app.ends_with("/${parts[parts.len()-1]}")
+}
+
+// Only the first item of each app artifact is the staged path. Subsequent
+// items may contain Homebrew options, and other artifacts are unrelated.
+priv fn linked_app(receipt: str, root: str, app: str) -> bool needs { Native } fails { std.json.Bad } {
+    let artifacts = std.json.Cursor.new(receipt).field("uninstall_artifacts")?
+    while artifacts.next_elem()? is .Some(artifact) {
+        let path = try { artifact.field("app")?.index(0)?.as_str()? } catch { std.json.Bad { .. } => continue }
+        if !staged_path(path, app) { continue }
+        let link = "$root/$path"
+        let parent = std.path.parent(link) ?? ""
+        if resolved(parent) == parent && Native.path_kind(link) == 1 && resolved(link) == app { return true }
+    }
+    false
+}
+
+priv fn matches_receipt(text: str, tap: str, version: str) -> bool {
+    let tab: Receipt = std.json.decode(text) catch { std.json.Bad { .. } => return false }
+    if tab.source.tap != tap { return false }
+    version.is_empty() || (tab.source.version is .Some(v) && v == version)
+}
+
+priv fn executable(path: str) -> bool needs { Native } {
+    Native.path_kind(path) == 2 && resolved(path) == path
+}
+
+priv fn cask_target(i: Inspection, prefix: str, tap: str, name: str) -> str needs { Native } {
+    let app = app_root(i.exe)
+    if app.is_empty() || i.bundle_id.is_empty() { return "" }
+    let root = "$prefix/Caskroom/$name"
+    let receipt = metadata("$root/.metadata/INSTALL_RECEIPT.json", false)
+    if !matches_receipt(receipt, tap, i.version) || !executable(i.exe) { return "" }
+    if !bundle_matches(i, i.exe, app) { return "" }
+    if linked_app(receipt, "$root/${i.version}", app) ?? false { return app }
+    ""
+}
+
+priv fn formula_target(i: Inspection, prefix: str, tap: str, name: str) -> str needs { Native } {
+    let cellar = "$prefix/Cellar/$name"
+    let original = "$cellar/${i.current}/"
+    if !i.exe.starts_with(original) { return "" }
+    let relative = i.exe[original.len()..].clone()
+    let binary = relative == "bin/$name"
+    if !binary && (!relative.starts_with("libexec/") || relative.split("/").len() != 5) { return "" }
+    let root = "$cellar/${i.version}"
+    if resolved("$prefix/opt/$name") != root { return "" }
+    let receipt = metadata("$root/INSTALL_RECEIPT.json", false)
+    if !matches_receipt(receipt, tap, "") { return "" }
+    let exe = "$root/$relative"
+    if !executable(exe) { return "" }
+    if binary { return exe }
+    let app = app_root(exe)
+    if bundle_matches(i, exe, app) { return app }
+    ""
+}
+
+priv fn locate(i: Inspection) -> Option<Location> needs { Native } {
+    let cask = cask_name(i.formula, i.current)
+    if cask.is_empty() || cask != i.cask || cask_name(i.formula, i.version).is_empty() { return .None }
+    let parts = i.formula.split("/")
+    let tap = "${parts[0]}/${parts[1]}"
+    let names = ["${parts[0]}-${parts[2]}", parts[2].clone()]
+    for index in 0..names.len() {
+        let is_cask = index == 0
+        let name = names[index]
+        let pins = if is_cask { "pinned_casks" } else { "pinned" }
+        for prefix in i.prefixes {
+            let path = if is_cask { cask_target(i, prefix, tap, name) }
+                else { formula_target(i, prefix, tap, name) }
+            if path.is_empty() { continue }
+            let command = "$prefix/bin/brew"
+            let real = resolved(command)
+            let trusted = real == command || real == "$prefix/Homebrew/bin/brew"
+            return .Some(Location {
+                prefix: prefix.clone(), formula: if is_cask { cask.clone() } else { i.formula.clone() },
+                cask: is_cask, path, brew: if trusted { command } else { "" },
+                pinned: Native.path_kind("$prefix/var/homebrew/$pins/$name") != 0
+            })
+        }
+    }
+    .None
+}
+
+@c_fn("tf_inspect")
+priv fn inspect_provider(kind: u64, input: [u8], data: [u8], mut output: [u8]) -> u64 needs { Native } {
+    let text = std.text.from_utf8_slice(input) ?? ""
+    // See TFInspection in native/homebrew.h. Zero always means rejection.
+    if kind == 2 { return source_code(.Homebrew(inspect_output(text, data))) }
+    if kind == 1 {
+        let app: DirectApp = std.json.decode(text) catch { std.json.Bad { .. } => return 0 }
+        if direct_allowed(app) && resolved(app.path) == app.path { return 1 }
+        return 0
+    }
+    if kind != 0 { return 0 }
+    let request: Inspection = std.json.decode(text) catch { std.json.Bad { .. } => return 0 }
+    let .Some(location) = locate(request) else { return 0 }
+    let reply = std.json.encode(location)
+    if reply.len() > output.len() { return 0 }
+    for index in 0..reply.len() { output[index] = reply.byte(index) }
+    reply.len()
+}

@@ -13,27 +13,33 @@ static BOOL safeFeed(NSDictionary *info) {
     if (![info[@"SUFeedURL"] isKindOfClass:NSString.class] || ![info[@"SUPublicEDKey"] isKindOfClass:NSString.class]) return NO;
     NSURL *url = [NSURL URLWithString:info[@"SUFeedURL"] ?: @""];
     NSData *key = [[NSData alloc] initWithBase64EncodedString:info[@"SUPublicEDKey"] ?: @"" options:0];
-    return [url.scheme isEqual:@"https"] && url.host.length && !url.user && !url.password && key.length == 32 &&
-        [info[@"SURequireSignedFeed"] isEqual:@YES] && [info[@"SURequireFeedBundleIdentifier"] isEqual:@YES] &&
-        [info[@"SUVerifyUpdateBeforeExtraction"] isEqual:@YES] &&
-        [info[@"SUSignedFeedFailureExpirationInterval"] isEqual:@0] &&
-        [info[@"SUAllowsPackageUpdates"] isEqual:@NO] && [info[@"SUEnableAutomaticChecks"] isEqual:@NO] &&
-        [info[@"SUAutomaticallyUpdate"] isEqual:@NO];
+    return [url.scheme isEqual:@"https"] && url.host.length && !url.user && !url.password && key.length == 32;
+}
+
+static BOOL directIdentity(NSDictionary *config, NSBundle *app, NSString *exe, NSString *home) {
+    NSDictionary *info = app.infoDictionary;
+    if (![exe isEqual:app.executablePath] || !safeFeed(info)) return NO;
+    NSDictionary *request = @{
+        @"home": home, @"path": app.bundlePath, @"exe": exe, @"bundle": bundleIdentity(info),
+        @"current": config[@"current"] ?: @"", @"bundle_id": config[@"bundle_id"] ?: @"",
+        @"feed": @{
+            @"signed_feed": info[@"SURequireSignedFeed"] ?: NSNull.null,
+            @"match_bundle": info[@"SURequireFeedBundleIdentifier"] ?: NSNull.null,
+            @"verify_before_extraction": info[@"SUVerifyUpdateBeforeExtraction"] ?: NSNull.null,
+            @"failure_expiration": info[@"SUSignedFeedFailureExpirationInterval"] ?: NSNull.null,
+            @"package_updates": info[@"SUAllowsPackageUpdates"] ?: NSNull.null,
+            @"automatic_checks": info[@"SUEnableAutomaticChecks"] ?: NSNull.null,
+            @"automatic_updates": info[@"SUAutomaticallyUpdate"] ?: NSNull.null
+        }
+    };
+    if (![NSJSONSerialization isValidJSONObject:request]) return NO;
+    NSData *bytes = [NSJSONSerialization dataWithJSONObject:request options:0 error:nil];
+    return tf_inspect(TFDirectIdentity, bytes.bytes, bytes.length, NULL, 0, NULL, 0) == 1;
 }
 
 static NSBundle *directApp(NSDictionary *config, NSString *exe) {
     NSBundle *app = NSBundle.mainBundle;
-    NSString *path = app.bundlePath;
-    NSString *parent = path.stringByDeletingLastPathComponent;
-    if (![parent isEqual:@"/Applications"] &&
-        ![parent isEqual:[NSHomeDirectory() stringByAppendingString:@"/Applications"]]) return nil;
-    NSString *version = config[@"current"];
-    if (!config[@"bundle_id"] || ![path.pathExtension isEqual:@"app"] ||
-        ![canonical(path) isEqual:path] || ![exe isEqual:app.executablePath] ||
-        ![app.bundleIdentifier isEqual:config[@"bundle_id"]] ||
-        ![app.infoDictionary[@"CFBundleShortVersionString"] isEqual:version] ||
-        !safeFeed(app.infoDictionary) || !signedBundle(path)) return nil;
-    return app;
+    return directIdentity(config, app, exe, NSHomeDirectory()) && signedBundle(app.bundlePath) ? app : nil;
 }
 
 static NSBundle *embeddedInstaller(NSBundle *app) {

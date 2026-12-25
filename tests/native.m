@@ -31,7 +31,7 @@ static void checkRetry(void) {
         current->flow.code = TFChecking;
         [current URLSession:NSURLSession.sharedSession task:(id)task didCompleteWithError:nil];
         assert(tf_load().code == TFResponse && tf_load().http == 429);
-        assert([json(payload(2, 6))[@"retry"] isEqual:delay.stringValue]);
+        assert([json(payload(2, 2))[@"retry"] isEqual:delay.stringValue]);
         assert(!current.data);
     }
     const uint64_t now = 1700000000;
@@ -146,7 +146,7 @@ static void checkLive(void) {
     assert([json(data)[@"tag_name"] hasPrefix:@"v"]);
     tf_resolve(token, (const uint8_t *)"1.0.0", 5, true, NULL, 0);
     spin(TFChecking);
-    assert(tf_load().code == TFAvailable && tf_load().source == TFUnknown);
+    assert(tf_load().code == TFInspect && tf_load().source == TFUnknown);
     assert(!tf_install(token) && !tf_finish_quit(token));
     NSLog(@"HTTPS %@", json(data)[@"tag_name"]);
 }
@@ -169,7 +169,7 @@ static void checkKeg(NSString *prefix, NSString *name) {
     assert(!detectKeg(wrong, exe, @[prefix]));
     TFKeg *keg = detectKeg(config, exe, @[prefix]);
     assert(keg);
-    assert([keg probe:@"2.0.0"] == TFNeedsInfo && keg.info.length);
+    assert([keg probe:@"2.0.0"] == TFReady);
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *pin = [prefix stringByAppendingFormat:@"/var/homebrew/pinned/%@", name];
     assert([fm createSymbolicLinkAtPath:pin withDestinationPath:@"missing" error:nil]);
@@ -189,13 +189,6 @@ static void checkKeg(NSString *prefix, NSString *name) {
     assert(!tf_install(9) && tf_load().code == TFAvailable);
     current.directProbe = directInstaller;
     assert(!tf_install(8) && tf_install(9) && !tf_install(9));
-    spin(TFInstalling);
-    assert(tf_load().code == TFRecheck);
-    assert(!tf_cask(9) && tf_size(9, 2) && tf_size(9, 3) && tf_size(9, 4) && tf_size(9, 5));
-    tf_upgrade(8, TFReady);
-    assert(tf_load().code == TFRecheck);
-    tf_upgrade(9, TFReady);
-    tf_upgrade(9, TFUnavailable);
     spin(TFInstalling);
     assert(tf_load().code == TFRestartRequired && tf_load().percent == 100);
     assert([current.launchPath containsString:@"/2.0.0/"]);

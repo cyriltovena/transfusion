@@ -1,0 +1,38 @@
+namespace transfusion
+
+// Foundation parses the URL and Ed25519 key. Decode the actual plist
+// booleans strictly so an absent negative flag cannot default to false.
+@derive(std.Json, Copy)
+priv struct Feed {
+    signed_feed: bool
+    match_bundle: bool
+    verify_before_extraction: bool
+    failure_expiration: u64
+    package_updates: bool
+    automatic_checks: bool
+    automatic_updates: bool
+}
+
+@derive(std.Json)
+priv struct DirectApp {
+    home: str
+    path: str
+    exe: str
+    bundle_id: str
+    current: str
+    bundle: Bundle
+    feed: Feed
+}
+
+priv fn direct_allowed(app: DirectApp) -> bool {
+    if app.bundle_id.is_empty() || app.bundle.identifier != app.bundle_id ||
+        app.current.is_empty() || app.bundle.version != app.current { return false }
+    if app_root(app.exe) != app.path || app.path.is_empty() ||
+        "${app.path}/Contents/MacOS/${app.bundle.executable}" != app.exe { return false }
+    let parent = std.path.parent(app.path) ?? ""
+    if parent != "/Applications" && parent != "${app.home}/Applications" { return false }
+    let feed = app.feed
+    feed.signed_feed && feed.match_bundle && feed.verify_before_extraction &&
+        feed.failure_expiration == 0 && !feed.package_updates &&
+        !feed.automatic_checks && !feed.automatic_updates
+}

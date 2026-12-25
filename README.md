@@ -10,14 +10,27 @@ the automatic update preference and the decision to quit.
 blood pkg add github:cyriltovena/transfusion@v0.1.0-alpha.8 --allow-ffi
 ```
 
-For an existing dependency, change its Git tag and add `allow_ffi: true` on
-the Transfusion `Dep`. Run `blood pkg update transfusion`. Commit both the
-manifest and the lock. The FFI grant allows native code in this dependency.
-Building a consumer needs no host symbols, callbacks, SDK download or
-Sparkle link flags. If you distribute a direct app with installation
-support, also use this tag's staging script and sign the new nested
-plug-in. Read-only and Homebrew builds need no packaging changes.
-A workspace that grants FFI indirectly must grant the path to Transfusion.
+The command above installs the published preview. **On this development
+branch**, use a commit pin and grant the package's read-only worker callback.
+For example, from a clean consumer using a local Transfusion checkout:
+
+```sh
+repo=/absolute/path/to/transfusion
+blood pkg add "file://$repo" --rev "$(git -C "$repo" rev-parse HEAD)" \
+  --allow-ffi --allow-callback tf_inspect
+```
+
+For an existing dependency, keep `allow_ffi: true` and add
+`allow_callbacks: ["tf_inspect"]` to the Transfusion `Dep` alongside the new
+revision. Run `blood pkg update transfusion`. Commit the manifest and lock.
+Blood checks the grant for all targets, including read-only and cross-platform
+consumers. Transfusion implements the callback. The host supplies no new code.
+Indirect workspace grants must cover the path to Transfusion.
+
+No SDK download or Sparkle link flags are needed to build a consumer.
+For a direct app with installation support, also use the matching staging
+script and sign the nested plug-in. Read-only and Homebrew builds need
+no changes to their app bundles.
 
 The pure API still works. `from_github(current, json)?` returns only newer
 stable releases. Use `latest(current, json)?` to keep the current changelog.
@@ -89,11 +102,10 @@ same session slot. They skip the network and provider probes. Use status
 
 ## App integration with installation support
 
-**Migration from alpha.7**. Update the tag and lock as described above.
-The public API, copyable handles and FFI grant stay the same. Continue to
-poll during both `.Checking` and `.Installing`. A worker runs Homebrew
-inspection. The next poll applies the Blood eligibility rules, including
-a fresh inspection before an upgrade. No host callback grant is required.
+**Migration from alpha.7 or alpha.8**. Apply the callback grant above.
+The public API and copyable handles stay the same. Continue to poll during
+both `.Checking` and `.Installing`. The worker evaluates Homebrew replies
+and checks eligibility again immediately before an upgrade.
 
 **Migration from alpha.6**. Replace the boolean `restart` branch with a
 match on [the restart decision](#restart-and-final-quit). Add
@@ -259,7 +271,10 @@ let updates = transfusion.Updater.fixture(config, transfusion.Fixture {
 
 Blood builds the GitHub URL, validates package names and release data,
 interprets HTTP headers, compares versions and evaluates Homebrew JSON.
-It owns the session lifecycle, the daily deadline, cancellation, consent,
+The private `tf_inspect` callback runs the Blood rules for Cellar and Caskroom
+paths, receipts, pins, bundle identity, staged links and signed feed settings.
+It can read file metadata and inspect bytes. It cannot run commands or quit
+the app. Blood owns the session lifecycle, the daily deadline, cancellation, consent,
 one-use quit approvals and offline test scenarios. A new owner keeps the
 deadline and quit sequence. A stale handle cannot affect a new owner.
 
@@ -396,8 +411,8 @@ tests/consumer.sh
 Keep the SDK outside the Blood package and use the export above.
 The native tests use fake prefixes, receipts and brew commands.
 The signing test uses temporary CryptoKit keys and an ad hoc fixture.
-Consumer tests fetch the published
-tag by default. They use `nm` and `strings` on both release architectures
+Consumer tests fetch the current local Git commit by default.
+Commit changes first or pass a specific Git source and revision. They use `nm` and `strings` on both release architectures
 to check the read-only and installer builds. Set `TF_LIVE=1` for public
 Leech HTTPS checks in native and consumer tests. The Intel consumer uses `blood build --lto full --target
 x86_64-apple-darwin` to avoid a Blood 0.0.23 LLVM relocation error.

@@ -1,0 +1,91 @@
+namespace transfusion
+
+test "only canonical bundle layouts can identify a host" {
+    let path = "/Applications/Fancy Test.app"
+    assert app_root("$path/Contents/MacOS/Example") == path
+    for invalid in ["Test.app/Contents/MacOS/Test", "/A.app/Contents/Other/T", "/A.app/Contents/MacOS/",
+        "/A.app/Contents/MacOS/..", "/A.app//Contents/MacOS/T", "/A.app/Contents/MacOS/T\0x",
+        "/A.app/Contents/MacOS/T/helper", "/A/Contents/MacOS/T"] {
+        assert app_root(invalid).is_empty()
+    }
+}
+
+test "cask links must name the exact bundle without escaping the staged directory" {
+    let app = "/Applications/Pulse.app"
+    assert staged_path("Pulse.app", app) && staged_path("archive/Pulse.app", app)
+    for invalid in ["", "NotPulse.app", "/Pulse.app", "x//Pulse.app", "a/../Pulse.app",
+        "./Pulse.app", "dir/./Pulse.app", "Pulse.app/", "dir\0/Pulse.app"] {
+        assert !staged_path(invalid, app)
+    }
+}
+
+test "cask receipts require an exact source version and both providers require the tap" {
+    let receipt = r#"{"source":{"tap":"vendor/tap","version":"1.0.0"}}"#
+    assert matches_receipt(receipt, "vendor/tap", "1.0.0")
+    assert !matches_receipt(receipt, "vendor/tap", "2.0.0")
+    assert !matches_receipt(receipt, "other/tap", "")
+    let formula = r#"{"source":{"tap":"vendor/tap"}}"#
+    assert matches_receipt(formula, "vendor/tap", "") && !matches_receipt(formula, "vendor/tap", "1.0.0")
+    assert !matches_receipt(r#"{"source":{"tap":"vendor/tap","tap":"other"}}"#, "vendor/tap", "")
+}
+
+priv fn signed_app(root: str) -> DirectApp {
+    DirectApp {
+        home: "/Users/test", path: "$root/Pulse.app", exe: "$root/Pulse.app/Contents/MacOS/Pulse",
+        bundle_id: "org.test.pulse", current: "1.0.0",
+        bundle: Bundle { identifier: "org.test.pulse", version: "1.0.0", executable: "Pulse" },
+        feed: Feed {
+            signed_feed: true, match_bundle: true, verify_before_extraction: true, failure_expiration: 0,
+            package_updates: false, automatic_checks: false, automatic_updates: false
+        }
+    }
+}
+
+test "direct updates require an eligible installation directory and the exact running bundle" {
+    let app = signed_app("/Applications")
+    assert direct_allowed(app) && direct_allowed(signed_app("/Users/test/Applications"))
+    assert !direct_allowed(signed_app("/Users/other/Applications"))
+    assert !direct_allowed(signed_app("/Applications/Other"))
+    assert !direct_allowed(signed_app("/Volumes/Update"))
+    app.bundle.version = "1.0.1"
+    assert !direct_allowed(app)
+    app.bundle.version = "1.0.0"
+    app.bundle.identifier = "org.test.other"
+    assert !direct_allowed(app)
+    app.bundle.identifier = "org.test.pulse"
+    app.bundle.executable = "helper"
+    assert !direct_allowed(app)
+}
+
+test "direct feed rules cannot enable independent upgrades or omit verification" {
+    let app = signed_app("/Applications")
+    let safe = app.feed
+    app.feed.signed_feed = false
+    assert !direct_allowed(app)
+    app.feed = safe
+    app.feed.match_bundle = false
+    assert !direct_allowed(app)
+    app.feed = safe
+    app.feed.verify_before_extraction = false
+    assert !direct_allowed(app)
+    app.feed = safe
+    app.feed.failure_expiration = 10
+    assert !direct_allowed(app)
+    app.feed = safe
+    app.feed.package_updates = true
+    assert !direct_allowed(app)
+    app.feed = safe
+    app.feed.automatic_checks = true
+    assert !direct_allowed(app)
+    app.feed = safe
+    app.feed.automatic_updates = true
+    assert !direct_allowed(app)
+}
+
+test "the worker rejects malformed command output and metadata before eligibility" {
+    assert inspect_output("{}", [255]) is .InspectionFailed
+    let expected = r#"{"name":"a/b/c","installed":"1.0.0","target":"2.0.0","cask":false}"#
+    assert inspect_output(expected, [255]) is .InspectionFailed
+    assert inspect_output(expected, "") is .InspectionFailed
+    assert inspect_output(expected, Vec.filled<u8>(2097153, 32)) is .InspectionFailed
+}

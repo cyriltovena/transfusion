@@ -15,5 +15,6 @@ void tf_resolve(uint64_t id, const uint8_t *p, size_t n, bool valid, const uint8
 bool tf_install(uint64_t id) { return false; }
 bool tf_approve_sparkle(uint64_t id) { return false; }
 bool tf_finish_quit(uint64_t id) { return false; }
-bool tf_cask(uint64_t id) { return false; }
-void tf_upgrade(uint64_t id, uint64_t result) {}
+uint64_t tf_realpath(const uint8_t *p, size_t n, uint8_t *out, size_t cap) { return 0; }
+uint64_t tf_path_kind(const uint8_t *p, size_t n) { return 3; }
+uint64_t tf_metadata(const uint8_t *p, size_t n, bool plist, uint8_t *out, size_t cap) { return 0; }

@@ -15,7 +15,7 @@ test "a replacement owner cannot reset the daily deadline or reuse response data
 }
 
 test "active attempts exclude replacement and manual retries at every callback boundary" {
-    for code in [CHECKING, RESPONSE, INSPECT, INSTALLING, RECHECK, RESTART_REQUIRED, RESTARTING, UNSUPPORTED] {
+    for code in [CHECKING, RESPONSE, INSPECT, INSTALLING, RESTART_REQUIRED, RESTARTING, UNSUPPORTED] {
         let f = Flow { token: 7, code }
         assert next_owner(f, false).token == 0 && next_owner(f, true).token == 0
         assert attempt(f, false, 0.0).token == 0 && attempt(f, true, 0.0).token == 0

@@ -17,14 +17,13 @@ int main(int argc, char **argv) {
         config[@"cask"] = @"cyriltovena/tap/cyriltovena-pulse";
         TFKeg *keg = detectKeg(config, exe, @[prefix]);
         assert(keg && [keg probe:nil] == TFUnavailable);
-        assert([keg probe:@"2.0.0"] == TFNeedsInfo && keg.info.length);
+        assert([keg probe:@"2.0.0"] == TFReady);
         NSString *pin = [prefix stringByAppendingString:@"/var/homebrew/pinned_casks/cyriltovena-pulse"];
         NSFileManager *fm = NSFileManager.defaultManager;
         for (NSString *mode in @[@"untrusted", @"failed", @"empty", @"malformed", @"incomplete"]) {
             NSString *flag = [prefix stringByAppendingPathComponent:mode];
             assert([fm createFileAtPath:flag contents:nil attributes:nil]);
-            BOOL hasBody = [mode isEqual:@"malformed"] || [mode isEqual:@"incomplete"];
-            assert([keg probe:@"2.0.0"] == (hasBody ? TFNeedsInfo : TFInspectionFailed));
+            assert([keg probe:@"2.0.0"] == TFInspectionFailed);
             assert(![fm fileExistsAtPath:[prefix stringByAppendingString:@"/upgraded"]]);
             assert([fm removeItemAtPath:flag error:nil]);
         }

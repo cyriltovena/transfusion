@@ -1,7 +1,7 @@
 namespace transfusion
 
 // Shared state codes from native/driver.h. RESPONSE and INSPECT are pending
-// checks. RECHECK is already part of an install and cannot be cancelled.
+// checks. An install includes its final provider check and cannot be cancelled.
 priv const CHECKING: u64 = 1
 priv const AVAILABLE: u64 = 3
 priv const INSTALLING: u64 = 4
@@ -15,7 +15,6 @@ priv const HTTP_ERROR: u64 = 13
 priv const RELAUNCH_ERROR: u64 = 18
 priv const UNSUPPORTED: u64 = 19
 priv const INSPECT: u64 = 20
-priv const RECHECK: u64 = 21
 
 // A value snapshot of the main-thread owner. Keep in sync with native/control.h.
 // No Blood allocations or pointers survive a host callback.

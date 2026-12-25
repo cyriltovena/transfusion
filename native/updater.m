@@ -163,7 +163,7 @@ static dispatch_queue_t inspectionQueue(void) {
             if (flow.code != TFChecking) return;
             self.keg = keg;
             flow.source = source;
-            flow.code = source == TFNeedsInfo ? TFInspect : (self.next.length ? TFAvailable : TFCurrent);
+            flow.code = self.next.length ? TFInspect : TFCurrent;
         });
     });
 }
@@ -172,13 +172,14 @@ static dispatch_queue_t inspectionQueue(void) {
     [self transition:TFInstalling percent:101];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         if (self.keg) {
+            // Approval is scoped to this attempt. Recheck on the same worker
+            // immediately before Homebrew revalidates the receipt and pin.
             TFSource result = [self.keg probe:self.next];
+            NSString *path = result == TFReady ? [self.keg upgrade:self.next] : nil;
             dispatch_async(dispatch_get_main_queue(), ^{
-                if (result == TFNeedsInfo) flow.code = TFRecheck;
-                else {
-                    flow.source = result;
-                    [self transition:TFUpgrade percent:101];
-                }
+                flow.source = result;
+                self.launchPath = path;
+                [self transition:path ? TFRestartRequired : TFUpgrade percent:path ? 100 : 101];
             });
         } else {
             NSBundle *plugin = directInstaller(self.config, runningExecutable());
@@ -208,7 +209,6 @@ TFFlow tf_load(void) {
 void tf_store(const TFFlow *next) {
     TFSession *s = session(next->token);
     if (!s) return;
-    if (s->flow.code == TFInspect && next->code != TFInspect) s.keg.info = nil;
     if (s->flow.code == TFResponse && next->code != TFResponse) s.headers = nil;
     s->flow = *next;
     if (next->code == TFCancelled && !s.cancelled) {
@@ -276,11 +276,7 @@ static NSData *payload(uint64_t token, uint64_t field) {
     switch (field) {
         case 0: return s->flow.code == TFResponse ? (s->flow.offline ? s.input : s.data) : s.savedRelease;
         case 1: return [s.config[@"current"] dataUsingEncoding:NSUTF8StringEncoding];
-        case 2: return s.keg.info;
-        case 3: return [s.keg.formula dataUsingEncoding:NSUTF8StringEncoding];
-        case 4: return [s.keg.version dataUsingEncoding:NSUTF8StringEncoding];
-        case 5: return [s.next dataUsingEncoding:NSUTF8StringEncoding];
-        case 6: return s.headers;
+        case 2: return s.headers;
         default: return nil;
     }
 }
@@ -316,32 +312,6 @@ void tf_resolve(uint64_t id, const uint8_t *target, size_t size, bool valid,
             if (s->flow.code == TFChecking) [s detect];
         });
     }
-}
-bool tf_cask(uint64_t id) { return session(id).keg.caskExecutable != nil; }
-
-static TFSource checkedSource(uint64_t result) {
-    return result == TFReady || result == TFUnavailable || result == TFPinned ? result : TFInspectionFailed;
-}
-
-// Only the full Updater can consume the second inspection. Move out of
-// TFRecheck before dispatch so repeated callbacks cannot start two upgrades.
-void tf_upgrade(uint64_t id, uint64_t result) {
-    TFSession *s = session(id);
-    if (!s || s->flow.code != TFRecheck || s.directProbe != directInstaller || !s.keg.info) return;
-    s.keg.info = nil;
-    s->flow.source = checkedSource(result);
-    if (s->flow.source != TFReady) {
-        [s transition:TFUpgrade percent:101];
-        return;
-    }
-    s->flow.code = TFInstalling;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        NSString *path = [s.keg upgrade:s.next];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            s.launchPath = path;
-            [s transition:path ? TFRestartRequired : TFUpgrade percent:path ? 100 : 101];
-        });
-    });
 }
 
 bool tf_install(uint64_t id) {
