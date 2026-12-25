@@ -267,6 +267,29 @@ let updates = transfusion.Updater.fixture(config, transfusion.Fixture {
   the network, probes, commands, install UI, Sparkle or a relaunch helper.
   Test the host's final quit decision separately.
 
+## Portable release checks
+
+Use the same Blood request and response rules with your own HTTPS client
+on any platform. The macOS `Session` and `Updater` already do this for you.
+
+```blood
+let config = transfusion.Config { repo: "owner/repo", current: "1.0.0" }
+let .Some(plan) = config.request() else { return }
+// Send the GET with your client. On completion, pass the actual response.
+let result = config.response(transfusion.Response {
+    url: final_url, status: http_status, headers, received_at: unix_seconds,
+    network_error
+}, body)
+```
+
+Send `plan.url` with `plan.headers`. Require certificate validation and
+refuse redirects, cookies and credentials. Enforce `idle_timeout_seconds`
+and `total_timeout_seconds`. Stop at `max_bytes` while reading the body.
+Pass the body as bytes and the headers as a `Map<str, str>`. Use the receipt
+time in Unix seconds for absolute retry dates. On transport failure, set
+`network_error` to true. Use an empty URL and status zero if no reply arrived.
+The result is a read-only `Snapshot`. It cannot authorize an install or restart.
+
 ## Provider boundaries
 
 Blood builds the GitHub URL, validates package names and release data,
@@ -280,7 +303,7 @@ deadline and quit sequence. A stale handle cannot affect a new owner.
 
 The macOS bridge keeps a value copy of the session between callbacks.
 It uses a new native object for each check so late callbacks cannot change
-a retry. Objective-C handles URLSession, HTTP dates, files and processes,
+a retry. Objective-C handles URLSession, files and processes,
 code signatures, AppKit and Sparkle. All provider commands run off the
 main thread. Only the main thread reads or writes the session record.
 

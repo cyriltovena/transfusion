@@ -131,17 +131,14 @@ a = s.index("- (void)fetch {")
 b = s.index("- (void)URLSession:", a)
 s = s[:a] + r'''
 - (void)fetch {
-    if (atoi(getenv("TEST_MODE")) == 4) {
-        NSURL *url = [NSURL URLWithString:self.config[@"url"]];
-        NSHTTPURLResponse *http = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:429
-            HTTPVersion:@"HTTP/1.1" headerFields:@{@"Retry-After":@"300"}];
-        [self complete:http expected:url error:nil];
-        return;
-    }
+    int mode = atoi(getenv("TEST_MODE"));
+    NSURL *url = [NSURL URLWithString:self.config[@"request"][@"url"]];
+    if (mode == 7) url = [NSURL URLWithString:@"https://api.github.com/repos/other/repo/releases/latest"];
+    NSHTTPURLResponse *http = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:mode == 4 ? 429 : 200
+        HTTPVersion:@"HTTP/1.1" headerFields:@{@"Retry-After":@"300"}];
     NSString *json = @"{\"tag_name\":\"v2.0.0\",\"draft\":false,\"prerelease\":false,\"body\":null}";
-    self->flow.http = 200;
     self.data = [[json dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
-    self->flow.code = TFResponse;
+    [self complete:http error:mode == 8 ? [NSError errorWithDomain:NSURLErrorDomain code:-1001 userInfo:nil] : nil];
 }
 ''' + s[b:]
 assert s.count('NSString *exe = runningExecutable();') == 1
@@ -169,6 +166,8 @@ cp /usr/bin/true "$prefix/Apps/Pulse.app/Contents/MacOS/Pulse"
 cp "$tmp/cask/bin/brew" "$prefix/bin/brew"
 "$prefix/bin/brew" init
 export TEST_PREFIX="$prefix"
+TEST_MODE=7 "$tmp/host-test"
+TEST_MODE=8 "$tmp/host-test"
 TEST_MODE=4 "$tmp/host-test"
 TEST_MODE=0 "$tmp/host-test"
 for mode in malformed incomplete untrusted empty failed; do

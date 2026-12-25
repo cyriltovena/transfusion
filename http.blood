@@ -1,14 +1,5 @@
 namespace transfusion
 
-@derive(std.Json)
-priv struct HeaderFields {
-    now: u64
-    deadline: u64
-    retry: Option<str>
-    remaining: Option<str>
-    reset: Option<str>
-}
-
 @derive(Copy)
 priv struct Headers {
     now: u64 = 0
@@ -32,13 +23,54 @@ priv fn decimal_header(field: Option<str>) -> u64 {
     value
 }
 
-priv fn response_headers(bytes: [u8]) -> Headers {
-    let text = std.text.from_utf8_slice(bytes) catch { std.Malformed { .. } => return Headers {} }
-    let h: HeaderFields = std.json.decode(text) catch { std.json.Bad { .. } => return Headers {} }
+// IMF-fixdate is exactly 29 ASCII bytes. Round-trip through the standard
+// calendar to reject invalid dates, inconsistent weekdays and non-GMT zones.
+priv fn http_date(text: str) -> u64 {
+    if text.len() != 29 { return 0 }
+    for ch in text.chars() {
+        if ch > 127 { return 0 }
+    }
+    let month = match text[8..11] {
+        "Jan" => "01"
+        "Feb" => "02"
+        "Mar" => "03"
+        "Apr" => "04"
+        "May" => "05"
+        "Jun" => "06"
+        "Jul" => "07"
+        "Aug" => "08"
+        "Sep" => "09"
+        "Oct" => "10"
+        "Nov" => "11"
+        "Dec" => "12"
+        _ => { return 0 }
+    }
+    let iso = "${text[12..16]}-$month-${text[5..7]}T${text[17..25]}Z"
+    let ts = std.time.parse_rfc3339(iso) catch { std.Malformed { .. } => return 0 }
+    if ts.ns <= 0 || std.time.format_civil(std.time.utc(ts), "%a, %d %b %Y %T GMT") != text { return 0 }
+    (ts.ns / 1000000000).to_u64()
+}
+
+// Treat conflicting case variants as a present, malformed header.
+priv fn header(reply: Response, name: str) -> Option<str> {
+    let value: Option<str> = .None
+    for key in reply.headers.keys_view() {
+        if !std.text.eq_ignore_ascii_case(key, name) { continue }
+        if value.is_some() { return .Some("") }
+        value = reply.headers.lookup(key)
+    }
+    value
+}
+
+priv fn response_headers(reply: Response) -> Headers {
+    let retry = header(reply, "Retry-After")
+    let remaining = header(reply, "X-RateLimit-Remaining")
     Headers {
-        now: h.now, deadline: h.deadline, seconds: decimal_header(h.retry), reset: decimal_header(h.reset),
-        has_retry: h.retry.is_some(), has_remaining: h.remaining.is_some(),
-        exhausted: h.remaining is .Some(n) && n == "0"
+        now: reply.received_at,
+        deadline: if retry is .Some(date) { http_date(date) } else { 0 },
+        seconds: decimal_header(retry), reset: decimal_header(header(reply, "X-RateLimit-Reset")),
+        has_retry: retry.is_some(), has_remaining: remaining.is_some(),
+        exhausted: remaining is .Some(n) && n == "0"
     }
 }
 
@@ -49,6 +81,7 @@ priv fn rate_limited(http: u64, h: Headers) -> bool {
 // Delay at receipt. Never shorten an excessive server minimum or fall back
 // to the reset timestamp when the server sent a malformed Retry-After.
 priv fn retry_delay(h: Headers) -> u64 {
+    if h.now == 0 { return if h.seconds <= 86400 { h.seconds } else { 0 } }
     if !h.has_retry && h.has_remaining && !h.exhausted { return 0 }
     let deadline = if h.has_retry { h.deadline } else { h.reset }
     let delay = if deadline > h.now { deadline - h.now } else { h.seconds }
@@ -74,10 +107,15 @@ test "malformed retry fields cannot enable a fallback or set an arbitrary delay"
     for bad in ["", "0", "-1", "+5", " 60", "60s", "1.5", "18446744073709551616", "now", "６０"] {
         assert decimal_header(.Some(bad.clone())) == 0
     }
-    let invalid = response_headers(r#"{"now":100,"deadline":0,"retry":"60s","reset":"300","remaining":"0"}"#)
-    assert rate_limited(403, invalid) && retry_delay(invalid) == 0
-    let reset = response_headers(r#"{"now":100,"deadline":0,"retry":null,"reset":"300","remaining":"0"}"#)
+    let reply = Response { status: 403, url: "", received_at: 100 }
+    reply.headers.insert("X-RateLimit-Remaining", "0")
+    reply.headers.insert("x-ratelimit-reset", "300")
+    let reset = response_headers(reply)
     assert rate_limited(403, reset) && retry_delay(reset) == 200
-    let valid = response_headers(r#"{"now":100,"deadline":0,"retry":"60","reset":null,"remaining":null}"#)
+    reply.headers.insert("Retry-After", "60s")
+    let invalid = response_headers(reply)
+    assert rate_limited(403, invalid) && retry_delay(invalid) == 0
+    reply.headers.insert("Retry-After", "60")
+    let valid = response_headers(reply)
     assert rate_limited(429, valid) && retry_delay(valid) == 60
 }

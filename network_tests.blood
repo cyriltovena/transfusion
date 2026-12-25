@@ -1,0 +1,87 @@
+namespace transfusion
+
+priv const SAMPLE_RELEASE: str = r#"{"tag_name":"v1.1.0","draft":false,"prerelease":false,"body":"<script>","html_url":"https://other.invalid"}"#
+priv const SAMPLE_ENDPOINT: str = "https://api.github.com/repos/owner/repo/releases/latest"
+
+test "the portable GET is scoped, anonymous and bounded" {
+    let c = Config { repo: "owner/repo", current: "1.0.0" }
+    let .Some(plan) = c.request() else { assert false; return }
+    assert plan.url == SAMPLE_ENDPOINT && plan.max_bytes == 1048576
+    assert plan.idle_timeout_seconds == 15 && plan.total_timeout_seconds == 30
+    assert plan.headers.len() == 2 && plan.headers.get("Accept")? == "application/vnd.github+json"
+    assert plan.headers.get("User-Agent")? == "Transfusion/0.1"
+    for repo in ["", "owner/..", "owner/repo?x", "owner/repo/extra", "host@other/repo"] {
+        let invalid = Config { repo: repo.clone(), current: "1.0.0" }
+        assert invalid.request() is .None
+        let result = invalid.response(Response { status: 200, url: "" }, SAMPLE_RELEASE)
+        assert result.status is .Failed(.Configuration) && result.release is .None
+    }
+}
+
+test "portable checks return current notes and never authorize installation" {
+    let config = Config { repo: "owner/repo", current: "1.0.0", formula: "vendor/tap/app" }
+    let reply = Response { status: 200, url: SAMPLE_ENDPOINT }
+    let item = config.response(reply, SAMPLE_RELEASE)
+    assert item.status is .Available && item.http_status == 200
+    assert item.release is .Some(r) && r.tag == "v1.1.0" && r.notes == "<script>"
+    assert item.installation is .Unknown && item.action is .ShowRelease
+    config.current = "1.1.0"
+    let same = config.response(reply, SAMPLE_RELEASE)
+    assert same.status is .Current && same.release is .Some(r) && !r.available
+}
+
+test "transport failures and wrong endpoints always discard plausible release bytes" {
+    let config = Config { repo: "owner/repo", current: "1.0.0" }
+    for url in ["", "http://api.github.com/repos/owner/repo/releases/latest",
+        "https://api.github.com/repos/other/repo/releases/latest", "$SAMPLE_ENDPOINT?extra=1"] {
+        let result = config.response(Response { status: 200, url: url.clone() }, SAMPLE_RELEASE)
+        assert result.status is .Failed(.Response) && result.release is .None
+    }
+    let reply = Response { status: 200, url: SAMPLE_ENDPOINT }
+    assert config.response(reply, [255]).status is .Failed(.Response)
+    assert config.response(reply, "{}").status is .Failed(.Response)
+    for code in [0u64, 99u64, 600u64] {
+        reply.status = code
+        assert config.response(reply, SAMPLE_RELEASE).status is .Failed(.Response)
+    }
+    for code in [201u64, 302u64, 404u64, 502u64] {
+        reply.status = code
+        let failure = config.response(reply, SAMPLE_RELEASE)
+        assert failure.status is .Failed(.Http) && failure.release is .None
+    }
+    reply.status = 200
+    reply.network_error = true
+    let network = config.response(reply, SAMPLE_RELEASE)
+    assert network.status is .Failed(.Network) && network.release is .None
+}
+
+test "exactly one MiB is accepted and an extra byte rejects a valid response" {
+    let config = Config { repo: "owner/repo", current: "1.0.0" }
+    let reply = Response { status: 200, url: SAMPLE_ENDPOINT }
+    let data = Vec.filled<u8>(1048576, 32)
+    for index in 0..SAMPLE_RELEASE.len() { data[index] = SAMPLE_RELEASE.byte(index) }
+    assert config.response(reply, data).status is .Available
+    data.push(32)
+    assert config.response(reply, data).status is .Failed(.Response)
+}
+
+test "strict HTTP dates are UTC, locale independent and anchored to response receipt" {
+    let date = "Tue, 14 Nov 2023 22:14:20 GMT"
+    assert http_date(date) == 1700000060
+    assert http_date("Thu, 29 Feb 2024 00:00:00 GMT") == 1709164800
+    for bad in ["Mon, 14 Nov 2023 22:14:20 GMT", "Tue, 14 Nov 2023 22:14:20 UTC",
+        "Tue, 14 Nov 2023 22:14:60 GMT", "Tue, 14 Nov 2023 25:14:20 GMT", "Wed, 29 Feb 2023 00:00:00 GMT",
+        "Tue, 14 Nøv 2023 22:14:2 GMT", "Tue, 14 Nov 2023 22:14:20 GMT ", ""] {
+        assert http_date(bad) == 0
+    }
+    let config = Config { repo: "owner/repo", current: "1.0.0" }
+    let reply = Response { status: 403, url: SAMPLE_ENDPOINT, received_at: 1700000000 }
+    reply.headers.insert("rEtRy-AfTeR", date)
+    let result = config.response(reply, SAMPLE_RELEASE)
+    assert result.status is .Failed(.RateLimit) && result.retry_after_seconds is .Some(60)
+    reply.received_at = 0
+    assert config.response(reply, "").retry_after_seconds is .None
+    reply.received_at = 1700000000
+    reply.headers.insert("Retry-After", "90")
+    assert config.response(reply, "").retry_after_seconds is .None
+}

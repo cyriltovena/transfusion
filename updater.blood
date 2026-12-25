@@ -46,7 +46,7 @@ pub extern service Native {
     priv fn fixture(id: u64, body: [u8]) = "tf_fixture"
     priv fn size(id: u64, field: u64) -> u64 = "tf_size"
     priv fn read(id: u64, field: u64, mut out: [u8]) -> bool = "tf_read"
-    priv fn resolve(id: u64, target: [u8], valid: bool, cache: [u8]) = "tf_resolve"
+    priv fn resolve(next: Flow, target: [u8], cache: [u8]) = "tf_resolve"
     priv fn install(id: u64) -> bool = "tf_install"
     priv fn approve_sparkle(id: u64) -> bool = "tf_approve_sparkle"
     priv fn finish_quit(id: u64) -> bool = "tf_finish_quit"
@@ -63,7 +63,8 @@ pub struct Updater {
 // Homebrew identities to the native filesystem and process APIs.
 @derive(std.Json)
 priv struct NativeConfig {
-    url: str
+    request: Request
+    repo: str
     current: str
     formula: str
     cask: str
@@ -73,13 +74,13 @@ priv struct NativeConfig {
 }
 
 priv fn encode_config(config: Config) -> str {
-    if !valid_repo(config.repo) { return "{}" }
+    let .Some(request) = config.request() else { return "{}" }
     let parsed: Option<semver.Version> = try version(config.current)
     let current = if parsed is .Some(v) { v.to_str() } else { config.current.clone() }
     let cask = cask_name(config.formula, current)
     let formula = if cask.is_empty() { "" } else { config.formula.clone() }
     std.json.encode(NativeConfig {
-        url: "https://api.github.com/repos/${config.repo}/releases/latest",
+        request, repo: config.repo.clone(),
         current, formula, cask, bundle_id: config.bundle_id.clone(),
         probe_formula: config.probe_formula, install_ui: config.install_ui
     })
@@ -109,12 +110,6 @@ pub fn Updater.cancel(u: Updater) -> bool needs { Native } {
     cancel(owner(u.token))
 }
 
-priv fn decode_response(current: str, data: [u8]) -> Option<Option<Release>> {
-    let text = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => return .None }
-    let decoded: Option<Option<Release>> = try latest(current, text)
-    decoded
-}
-
 priv fn read_bytes(id: u64, field: u64) -> Vec<u8> needs { Native } {
     let size = Native.size(id, field)
     let data = Vec.filled<u8>(size, 0)
@@ -122,15 +117,35 @@ priv fn read_bytes(id: u64, field: u64) -> Vec<u8> needs { Native } {
     []
 }
 
-// Cache only the validated release for subsequent callbacks.
-priv fn receive(id: u64, current: str) -> Option<Release> needs { Native } {
-    let decoded = decode_response(current, read_bytes(id, 0))
-    if decoded is .Some(.Some(r)) {
-        let target = if r.available { r.version.clone() } else { "" }
-        Native.resolve(id, target, true, std.json.encode(r))
-        return .Some(r.clone())
+priv fn response_metadata(f: Flow, config: Config) -> Response needs { Native } {
+    if f.offline {
+        let reply = Response { status: f.http, url: endpoint(config.repo) }
+        if f.plan.retry != 0 { reply.headers.insert("Retry-After", "${f.plan.retry}") }
+        return reply
     }
-    Native.resolve(id, "", decoded.is_some(), "")
+    let text = std.text.from_utf8(read_bytes(f.token, 2)) ?? ""
+    std.json.decode<Response>(text) ?? Response { status: 0, url: "" }
+}
+
+// Discard the raw transport response on every path. Only validated releases
+// survive the callback. A fixture never schedules provider work.
+priv fn receive(f: Flow) -> Option<Release> needs { Native } {
+    let config = Config {
+        repo: std.text.from_utf8(read_bytes(f.token, 3)) ?? "",
+        current: std.text.from_utf8(read_bytes(f.token, 1)) ?? ""
+    }
+    let reply = response_metadata(f, config)
+    let next = f.clone()
+    let item = evaluate(mut next, config, reply, read_bytes(f.token, 0))
+    if next.code != CURRENT && next.code != AVAILABLE {
+        Native.store(next)
+        return .None
+    }
+    let target = if item is .Some(r) && r.available { r.version.clone() } else { "" }
+    let cache = if item is .Some(r) { std.json.encode(r) } else { "" }
+    if !next.offline { next.code = CHECKING }
+    Native.resolve(next, target, cache)
+    if next.offline { return item }
     .None
 }
 
@@ -168,30 +183,15 @@ priv fn cached_release(id: u64) -> Option<Release> needs { Native } {
 priv fn poll_release(f: Flow) -> Option<Release> needs { Native } {
     let id = f.token
     if id == 0 { return .None }
+    if f.code == RESPONSE { return receive(f) }
+    if f.code == CHECKING { return .None }
+    let release = cached_release(id)
     if f.code == INSPECT {
         let next = f
-        next.code = AVAILABLE
+        next.code = if release is .Some(r) && r.available { AVAILABLE } else { CURRENT }
         Native.store(next)
     }
-    if f.code == RESPONSE {
-        if f.http != 200 {
-            let retry = f.plan.retry
-            let headers = if f.offline { Headers { seconds: retry, has_retry: retry != 0 } }
-                else { response_headers(read_bytes(id, 2)) }
-            let limited = rate_limited(f.http, headers)
-            let next = f
-            next.code = if limited { RATE_LIMIT } else { HTTP_ERROR }
-            if limited { next.delay = retry_delay(headers) }
-            Native.store(next)
-            return .None
-        }
-        let current = std.text.from_utf8(read_bytes(id, 1)) ?? ""
-        let item = receive(id, current)
-        if owner(id).code == CHECKING { return .None }
-        return item
-    }
-    if f.code == CHECKING { return .None }
-    cached_release(id)
+    release
 }
 
 priv fn snapshot(f: Flow, move release: Option<Release>, offer: Action) -> Snapshot {

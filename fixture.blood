@@ -28,8 +28,8 @@ priv struct Script {
 priv fn script(config: Config, fixture: Fixture) -> Script {
     let code = fixture.http_status
     let response: u64 = if !valid_repo(config.repo) { CONFIGURATION }
-        else if code == 0 { 11 }
-        else if code < 100 || code > 599 || fixture.body.len() > 1048576 { 14 }
+        else if code == 0 { NETWORK }
+        else if code < 100 || code > 599 || fixture.body.len() > MAX_BODY { BAD_RESPONSE }
         else { RESPONSE }
     let installed: u64 = match fixture.outcome {
         .InstallFailure => 16

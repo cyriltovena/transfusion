@@ -24,7 +24,7 @@ pub fn main() {
             formula: "cyriltovena/tap/pulse", bundle_id: "dev.cyriltovena.pulse"
         }
         let mode = Loop.mode()
-        if mode >= 5 {
+        if mode == 5 || mode == 6 {
             config.formula = "cyriltovena/tap/leech"
             config.bundle_id = "com.github.cyriltovena.leech"
         }
@@ -43,6 +43,12 @@ pub fn main() {
         let u = Updater.new(config)
         assert u.check()
         let first = wait_for_result(u)
+        if mode == 7 || mode == 8 {
+            if mode == 7 { assert first.status is .Failed(.Response) }
+            else { assert first.status is .Failed(.Network) }
+            assert first.release is .None && first.installation is .Unknown && !u.install(false)
+            return
+        }
         if mode == 4 {
             assert first.status is .Failed(.RateLimit) && first.http_status == 429
             assert first.retry_after_seconds is .Some(300) && first.release is .None

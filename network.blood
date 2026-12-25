@@ -1,0 +1,79 @@
+namespace transfusion
+
+priv const MAX_BODY: u64 = 1048576
+
+/// A credential-free HTTPS GET. The transport must refuse redirects and
+/// enforce the byte limit while receiving data, before allocating the body.
+@derive(std.Json)
+pub struct Request {
+    pub url: str
+    pub headers: Map<str, str>
+    pub idle_timeout_seconds: u64
+    pub total_timeout_seconds: u64
+    pub max_bytes: u64
+}
+
+/// Supply the actual final URL and the Unix time in seconds at receipt.
+/// Keep header names as received. Never supply the intended URL as a fallback.
+@derive(std.Json)
+pub struct Response {
+    pub url: str
+    pub status: u64
+    pub headers: Map<str, str> = Map.new()
+    pub received_at: u64 = 0
+    pub network_error: bool = false
+}
+
+priv fn endpoint(repo: str) -> str {
+    if !valid_repo(repo) { return "" }
+    "https://api.github.com/repos/$repo/releases/latest"
+}
+
+pub fn Config.request(config: Config) -> Option<Request> {
+    let url = endpoint(config.repo)
+    if url.is_empty() { return .None }
+    let headers: Map<str, str> = Map.new()
+    headers.insert("Accept", "application/vnd.github+json")
+    headers.insert("User-Agent", "Transfusion/0.1")
+    .Some(Request {
+        url, headers, idle_timeout_seconds: 15, total_timeout_seconds: 30, max_bytes: MAX_BODY
+    })
+}
+
+priv fn decode_response(current: str, data: [u8]) -> Option<Option<Release>> {
+    let text = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => return .None }
+    let decoded: Option<Option<Release>> = try latest(current, text)
+    decoded
+}
+
+// Use the same gate for native, simulated and host-supplied responses. No
+// failure can reach provider detection, even with a valid-looking JSON body.
+priv fn evaluate(mut f: Flow, config: Config, reply: Response, body: [u8]) -> Option<Release> {
+    let expected = endpoint(config.repo)
+    if expected.is_empty() { f.code = CONFIGURATION; return .None }
+    f.http = reply.status
+    f.delay = 0
+    if reply.network_error { f.code = NETWORK; return .None }
+    f.code = BAD_RESPONSE
+    if reply.url != expected || reply.status < 100 || reply.status > 599 || body.len() > MAX_BODY {
+        return .None
+    }
+    if reply.status != 200 {
+        let headers = response_headers(reply)
+        if rate_limited(reply.status, headers) {
+            f.code = RATE_LIMIT
+            f.delay = retry_delay(headers)
+        } else { f.code = HTTP_ERROR }
+        return .None
+    }
+    let .Some(item) = decode_response(config.current, body) else { return .None }
+    f.code = if item is .Some(r) && r.available { AVAILABLE } else { CURRENT }
+    item
+}
+
+/// Interpret a completed GET without platform services or install authority.
+pub fn Config.response(config: Config, reply: Response, body: [u8]) -> Snapshot {
+    let f = Flow {}
+    let item = evaluate(mut f, config, reply, body)
+    snapshot(f, move item, .ShowRelease)
+}

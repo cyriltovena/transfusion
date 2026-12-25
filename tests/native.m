@@ -30,18 +30,12 @@ static void checkRetry(void) {
         current->flow.token = 2;
         current->flow.code = TFChecking;
         [current URLSession:NSURLSession.sharedSession task:(id)task didCompleteWithError:nil];
-        assert(tf_load().code == TFResponse && tf_load().http == 429);
-        assert([json(payload(2, 2))[@"retry"] isEqual:delay.stringValue]);
-        assert(!current.data);
+        NSDictionary *reply = json(payload(2, 2));
+        assert(tf_load().code == TFResponse && [reply[@"status"] integerValue] == 429);
+        assert([reply[@"headers"] isEqual:task.response.allHeaderFields]);
+        assert([reply[@"url"] isEqual:url.absoluteString] && [reply[@"received_at"] unsignedLongLongValue]);
+        assert([reply[@"network_error"] isEqual:@NO]);
     }
-    const uint64_t now = 1700000000;
-    NSData *date = headers(response(429, @{@"Retry-After":@"Tue, 14 Nov 2023 22:14:20 GMT"}), now);
-    assert([json(date)[@"deadline"] unsignedLongLongValue] == now + 60);
-    NSDictionary *h = json(headers(response(403, @{@"X-RateLimit-Reset":@"1700000300",
-        @"X-RateLimit-Remaining":@"0"}), now));
-    assert([h[@"reset"] isEqual:@"1700000300"] && [h[@"remaining"] isEqual:@"0"] && h[@"retry"] == NSNull.null);
-    [current complete:response(429, @{@"Retry-After":@"60"}) expected:[NSURL URLWithString:@"https://example.org"] error:nil];
-    assert(current->flow.code == TFBadResponse && !current->flow.delay);
 }
 
 static unsigned probes;
@@ -67,14 +61,15 @@ static void checkOptOut(void) {
     current.data = [NSMutableData dataWithLength:32];
     cancelCurrent();
     assert(tf_load().code == TFCancelled && !tf_size(3, false));
-    tf_resolve(3, (const uint8_t *)"2.0.0", 5, true, NULL, 0);
+    TFFlow next = {.token = 3, .code = TFChecking};
+    tf_resolve(&next, (const uint8_t *)"2.0.0", 5, NULL, 0);
     assert(tf_load().code == TFCancelled);
     current->flow.code = TFResponse;
     current.cancelled = NO;
     current->flow.automatic = YES;
     current.directProbe = countProbe;
     current.config = @{};
-    tf_resolve(3, (const uint8_t *)"2.0.0", 5, true, (const uint8_t *)"{}", 2);
+    tf_resolve(&next, (const uint8_t *)"2.0.0", 5, (const uint8_t *)"{}", 2);
     assert(tf_load().code == TFChecking && tf_size(3, false) == 2);
     cancelCurrent();
     assert(!tf_size(3, false));
@@ -97,7 +92,7 @@ static void checkOptOut(void) {
     current->flow.code = TFChecking;
     [current detect];
     spin(TFChecking);
-    assert(probes == 1 && tf_load().code == TFCurrent);
+    assert(probes == 1 && tf_load().code == TFInspect);
 }
 
 static void checkHTTP(void) {
@@ -111,9 +106,16 @@ static void checkHTTP(void) {
     TFSession *s = [TFSession new];
     s->flow.code = TFChecking;
     [s URLSession:session task:task didCompleteWithError:[NSError errorWithDomain:NSURLErrorDomain code:-1001 userInfo:nil]];
-    assert(s->flow.code == TFNetwork);
+    assert(s->flow.code == TFResponse && [json(s.response)[@"network_error"] isEqual:@YES]);
     s->flow.code = TFChecking;
-    [s URLSession:session dataTask:task didReceiveData:[NSMutableData dataWithLength:1024 * 1024 + 1]];
+    s.config = @{@"request": @{@"max_bytes": @1024}};
+    s.data = [NSMutableData data];
+    [s URLSession:session dataTask:task didReceiveData:[NSMutableData dataWithLength:1000]];
+    [s URLSession:session dataTask:task didReceiveData:[NSMutableData dataWithLength:24]];
+    assert(s->flow.code == TFChecking && s.data.length == 1024);
+    [s URLSession:session dataTask:task didReceiveData:[NSMutableData dataWithLength:1]];
+    assert(s->flow.code == TFBadResponse && !s.data);
+    [s URLSession:session task:task didCompleteWithError:nil];
     assert(s->flow.code == TFBadResponse);
     __block BOOL refused = NO;
     [s URLSession:session task:task willPerformHTTPRedirection:response(302) newRequest:[NSURLRequest requestWithURL:url]
@@ -128,23 +130,27 @@ static void checkHTTP(void) {
 }
 
 static void checkLive(void) {
-    NSData *config = [@"{\"url\":\"https://api.github.com/repos/cyriltovena/leech/releases/latest\",\"current\":\"0.0.1\"}" dataUsingEncoding:NSUTF8StringEncoding];
+    NSDictionary *plan = @{@"url": @"https://api.github.com/repos/cyriltovena/leech/releases/latest",
+        @"headers": @{@"Accept": @"application/vnd.github+json", @"User-Agent": @"Transfusion/0.1"},
+        @"idle_timeout_seconds": @15, @"total_timeout_seconds": @30, @"max_bytes": @1048576};
+    NSData *config = [NSJSONSerialization dataWithJSONObject:@{@"request": plan, @"current": @"0.0.1"} options:0 error:nil];
     uint64_t token = 5;
     TFFlow f = {.token = token, .code = TFChecking};
     assert(tf_begin(&f, config.bytes, config.length) && tf_start(&f));
     TFSession *old = current;
     NSURLSessionDataTask *attempt = old.request;
+    assert([[attempt.originalRequest valueForHTTPHeaderField:@"Accept"] isEqual:plan[@"headers"][@"Accept"]]);
     cancelCurrent();
     assert(tf_start(&f));
     assert(current != old && current->flow.token == old->flow.token);
     [old URLSession:NSURLSession.sharedSession task:attempt didCompleteWithError:[NSError errorWithDomain:NSURLErrorDomain code:-999 userInfo:nil]];
     assert(old->flow.code == TFCancelled && tf_load().code == TFChecking);
     spin(TFChecking);
-    assert(tf_load().code == TFResponse && tf_load().http == 200);
+    assert(tf_load().code == TFResponse && [json(payload(token, 2))[@"status"] integerValue] == 200);
     NSMutableData *data = [NSMutableData dataWithLength:tf_size(token, false)];
     assert(tf_read(token, false, data.mutableBytes, data.length));
     assert([json(data)[@"tag_name"] hasPrefix:@"v"]);
-    tf_resolve(token, (const uint8_t *)"1.0.0", 5, true, NULL, 0);
+    tf_resolve(&f, (const uint8_t *)"1.0.0", 5, NULL, 0);
     spin(TFChecking);
     assert(tf_load().code == TFInspect && tf_load().source == TFUnknown);
     assert(!tf_install(token) && !tf_finish_quit(token));

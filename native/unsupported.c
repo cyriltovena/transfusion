@@ -11,7 +11,7 @@ bool tf_start(const TFFlow *flow) { return false; }
 void tf_fixture(uint64_t id, const uint8_t *body, size_t len) {}
 uint64_t tf_size(uint64_t id, uint64_t field) { return 0; }
 bool tf_read(uint64_t id, uint64_t field, uint8_t *out, size_t size) { return false; }
-void tf_resolve(uint64_t id, const uint8_t *p, size_t n, bool valid, const uint8_t *cache, size_t len) {}
+void tf_resolve(const TFFlow *next, const uint8_t *p, size_t n, const uint8_t *cache, size_t len) {}
 bool tf_install(uint64_t id) { return false; }
 bool tf_approve_sparkle(uint64_t id) { return false; }
 bool tf_finish_quit(uint64_t id) { return false; }

@@ -11,30 +11,6 @@ static NSString *runningExecutable(void) {
     return canonical([NSString stringWithUTF8String:path]);
 }
 
-static const size_t maxBody = 1024 * 1024;
-
-// Foundation handles HTTP dates. Preserve the exact numeric fields and
-// distinguish missing headers from malformed ones for Blood.
-static NSData *headers(NSHTTPURLResponse *http, uint64_t now) {
-    NSString *retry = [http valueForHTTPHeaderField:@"Retry-After"];
-    uint64_t deadline = 0;
-    if (retry.length == 29) {
-        NSDateFormatter *formatter = [NSDateFormatter new];
-        formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
-        formatter.timeZone = [NSTimeZone timeZoneForSecondsFromGMT:0];
-        formatter.dateFormat = @"EEE, dd MMM yyyy HH:mm:ss 'GMT'";
-        NSDate *date = [formatter dateFromString:retry];
-        if (date.timeIntervalSince1970 > 0 && [[formatter stringFromDate:date] isEqual:retry])
-            deadline = date.timeIntervalSince1970;
-    }
-    NSDictionary *fields = @{
-        @"now": @(now), @"deadline": @(deadline), @"retry": retry ?: NSNull.null,
-        @"remaining": [http valueForHTTPHeaderField:@"X-RateLimit-Remaining"] ?: NSNull.null,
-        @"reset": [http valueForHTTPHeaderField:@"X-RateLimit-Reset"] ?: NSNull.null
-    };
-    return [NSJSONSerialization dataWithJSONObject:fields options:0 error:nil];
-}
-
 typedef NSBundle *(*TFDirectProbe)(NSDictionary *, NSString *);
 
 @interface TFSession : NSObject <NSURLSessionDataDelegate>
@@ -42,7 +18,7 @@ typedef NSBundle *(*TFDirectProbe)(NSDictionary *, NSString *);
     @public TFFlow flow; // Main thread only, including delegate callbacks.
 }
 @property(atomic) BOOL cancelled; // Also read on the inspection queue.
-@property(copy) NSData *headers;
+@property(copy) NSData *response;
 @property TFDirectProbe directProbe;
 @property(copy) NSDictionary *config;
 @property(weak) NSURLSessionDataTask *request;
@@ -98,15 +74,14 @@ static dispatch_queue_t inspectionQueue(void) {
 }
 
 - (void)fetch {
-    NSString *endpoint = self.config[@"url"];
-    NSURL *url = endpoint.length ? [NSURL URLWithString:endpoint] : nil;
+    NSDictionary *plan = self.config[@"request"];
+    NSURL *url = plan ? [NSURL URLWithString:plan[@"url"]] : nil;
     if (!url) { flow.code = TFConfiguration; return; }
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
-    [request setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
-    [request setValue:@"Transfusion/0.1" forHTTPHeaderField:@"User-Agent"];
+    request.allHTTPHeaderFields = plan[@"headers"];
     NSURLSessionConfiguration *options = NSURLSessionConfiguration.ephemeralSessionConfiguration;
-    options.timeoutIntervalForRequest = 15;
-    options.timeoutIntervalForResource = 30;
+    options.timeoutIntervalForRequest = [plan[@"idle_timeout_seconds"] doubleValue];
+    options.timeoutIntervalForResource = [plan[@"total_timeout_seconds"] doubleValue];
     options.URLCache = nil;
     options.URLCredentialStorage = nil;
     options.HTTPCookieStorage = nil;
@@ -126,28 +101,32 @@ static dispatch_queue_t inspectionQueue(void) {
 }
 - (void)URLSession:(NSURLSession *)session dataTask:(NSURLSessionDataTask *)task didReceiveData:(NSData *)data {
     if (flow.code != TFChecking) return;
-    if (self.data.length + data.length > maxBody) {
+    NSUInteger limit = [self.config[@"request"][@"max_bytes"] unsignedIntegerValue];
+    if (data.length > limit || self.data.length > limit - data.length) {
+        self.data = nil;
         flow.code = TFBadResponse;
         [task cancel];
         return;
     }
     [self.data appendData:data];
 }
-- (void)complete:(NSHTTPURLResponse *)http expected:(NSURL *)url error:(NSError *)error {
-    flow.http = [http isKindOfClass:NSHTTPURLResponse.class] ? http.statusCode : 0;
-    if (error) flow.code = TFNetwork;
-    else if (!flow.http || ![http.URL isEqual:url]) flow.code = TFBadResponse;
-    else {
-        if (flow.http != 200) {
-            self.data = nil;
-            self.headers = headers(http, NSDate.date.timeIntervalSince1970);
-        }
-        flow.code = TFResponse;
-    }
-}
-- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+// Preserve transport facts until Blood consumes this attempt. URLSession
+// owns TLS, redirect refusal, cancellation and the streaming byte limit.
+- (void)complete:(NSHTTPURLResponse *)http error:(NSError *)error {
     if (flow.code != TFChecking) return;
-    [self complete:(NSHTTPURLResponse *)task.response expected:task.originalRequest.URL error:error];
+    NSDictionary *reply = @{
+        @"url": http.URL.absoluteString ?: @"", @"status": @(http.statusCode),
+        @"headers": http.allHeaderFields ?: @{}, @"network_error": error ? @YES : @NO,
+        @"received_at": @((uint64_t)NSDate.date.timeIntervalSince1970)
+    };
+    if ([NSJSONSerialization isValidJSONObject:reply])
+        self.response = [NSJSONSerialization dataWithJSONObject:reply options:0 error:nil];
+    flow.code = TFResponse;
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    NSHTTPURLResponse *http = [task.response isKindOfClass:NSHTTPURLResponse.class] ? (id)task.response : nil;
+    [self complete:http error:error];
 }
 
 - (void)detect {
@@ -163,7 +142,7 @@ static dispatch_queue_t inspectionQueue(void) {
             if (flow.code != TFChecking) return;
             self.keg = keg;
             flow.source = source;
-            flow.code = self.next.length ? TFInspect : TFCurrent;
+            flow.code = TFInspect;
         });
     });
 }
@@ -209,7 +188,10 @@ TFFlow tf_load(void) {
 void tf_store(const TFFlow *next) {
     TFSession *s = session(next->token);
     if (!s) return;
-    if (s->flow.code == TFResponse && next->code != TFResponse) s.headers = nil;
+    if (s->flow.code == TFResponse && next->code != TFResponse) {
+        s.response = nil;
+        s.data = nil;
+    }
     s->flow = *next;
     if (next->code == TFCancelled && !s.cancelled) {
         s.cancelled = YES;
@@ -276,7 +258,8 @@ static NSData *payload(uint64_t token, uint64_t field) {
     switch (field) {
         case 0: return s->flow.code == TFResponse ? (s->flow.offline ? s.input : s.data) : s.savedRelease;
         case 1: return [s.config[@"current"] dataUsingEncoding:NSUTF8StringEncoding];
-        case 2: return s.headers;
+        case 2: return s.response;
+        case 3: return [s.config[@"repo"] dataUsingEncoding:NSUTF8StringEncoding];
         default: return nil;
     }
 }
@@ -291,23 +274,16 @@ bool tf_read(uint64_t id, uint64_t field, uint8_t *out, size_t size) {
         return true;
     }
 }
-void tf_resolve(uint64_t id, const uint8_t *target, size_t size, bool valid,
-                const uint8_t *cache, size_t length) {
-    if (!session(id) || current->flow.code != TFResponse) return;
+void tf_resolve(const TFFlow *next, const uint8_t *target, size_t size, const uint8_t *cache, size_t length) {
+    TFSession *s = session(next->token);
+    if (!s || s->flow.code != TFResponse) return;
     @autoreleasepool {
-        current.data = nil;
-        if (!valid) { current->flow.code = TFBadResponse; return; }
-        if (length) current.savedRelease = [NSData dataWithBytes:cache length:length];
-        // Offline sessions have no native probe, even on a manual retry.
-        if (!current.directProbe) {
-            current->flow.code = size ? TFAvailable : TFCurrent;
-            return;
-        }
-        current.next = [[NSString alloc] initWithBytes:target length:size encoding:NSUTF8StringEncoding];
+        tf_store(next);
+        if (length) s.savedRelease = [NSData dataWithBytes:cache length:length];
+        if (next->offline) return;
+        s.next = [[NSString alloc] initWithBytes:target length:size encoding:NSUTF8StringEncoding];
         // Let the current host callback finish before starting a probe. A
         // synchronous cancel must win even if a worker is immediately free.
-        TFSession *s = current;
-        s->flow.code = TFChecking;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (s->flow.code == TFChecking) [s detect];
         });

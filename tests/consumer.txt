@@ -1,6 +1,13 @@
 namespace sample
 
 pub fn main() {
+    let config = transfusion.Config { repo: "owner/repo", current: "1.0.0" }
+    let .Some(plan) = config.request() else { assert false; return }
+    let reply = transfusion.Response { status: 200, url: plan.url.clone() }
+    let result = config.response(reply, r#"{"tag_name":"v1.1.0","body":"notes","draft":false,"prerelease":false}"#)
+    assert result.status is .Available && result.action is .ShowRelease
+    assert result.release is .Some(r) && r.tag == "v1.1.0" && r.notes == "notes"
+
     provide { transfusion.Native } {
         let u = transfusion.Updater.new(transfusion.Config {
             repo: "owner/../bad", current: "1.0.0"
