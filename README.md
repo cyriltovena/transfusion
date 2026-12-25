@@ -206,13 +206,16 @@ host callbacks. Consume the request once and clear the stored value.
   host-owned loop use its final teardown path. Never approve in the button
   handler, before a cancellable `terminate:`, or on an unrelated quit.
   Transfusion rechecks the target and starts the helper only here.
-  True means the helper started. Exit normally and promptly. A stale
-  request returns false. A launch failure sets `.Failed(.Relaunch)`.
+  A stale request returns false. If the target check fails or the helper
+  cannot start, Transfusion sets `.Failed(.Relaunch)`. True means only that
+  the helper started. Exit normally and promptly. After exit, the old host
+  cannot report a timeout or a [Gatekeeper refusal](#gatekeeper-and-distribution).
   If the host cannot identify a final quit, leave restart manual.
 - No timer retries a veto. The [AppKit test](tests/callbacks.txt) passes
   the request between callbacks and exercises veto, retry and stale copies.
 
 **Direct apps**. `.Sparkle` means the driver accepted the handoff.
+It does not confirm that macOS launched the replacement.
 Keep the normal host termination veto active and pump the event loop.
 Blood 0.0.23 returns `NSTerminateCancel` for a live window and queues
 `EV_QUIT(UI_QUIT_APP)`. Check the veto again on that event. If safe,
@@ -296,7 +299,7 @@ and [HTTP Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.
   the matching absolute brew path. No global refresh, cleanup or direct
   writes. Homebrew controls dependencies. A stale tap stays manual until
   refreshed separately. The helper waits up to 60 seconds for host exit
-  and opens the verified new keg target without replaying old arguments.
+  and attempts to open the verified new keg target without replaying old arguments.
 - **Homebrew casks** use the same host configuration and Homebrew state.
   Set `formula: "owner/tap/name"` and the app's `bundle_id`. The library
   checks for the corresponding `owner/tap/owner-name` cask in the standard
@@ -316,6 +319,28 @@ and [HTTP Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.
 - **Other installs** remain display only. This includes loose binaries
   outside a verified keg, translocated apps and custom prefixes. The
   updater never replaces a Homebrew path with a Sparkle download.
+
+## Gatekeeper and distribution
+
+A Homebrew receipt identifies the install. A valid code signature or signed
+Sparkle feed does not guarantee that macOS will launch the update.
+[Gatekeeper](https://support.apple.com/guide/security/gatekeeper-and-runtime-protection-sec5599b66df/web)
+checks developer identity, notarization and integrity. For public macOS
+distribution outside the App Store, sign with Developer ID and notarize
+the release. An ad hoc build can pass `codesign --verify` and still fail
+before the updater runs.
+
+[Homebrew quarantines cask downloads](https://docs.brew.sh/Supply-Chain-Security).
+If a formula and a cask share an archive, the formula can reuse a quarantined
+download. Pulse reproduced this with identical archive hashes. A formula-only
+test with an empty cache missed the failure.
+
+Test the published downloads in disposable prefixes and app directories
+with default macOS protections. Test the cask and formula separately with
+fresh caches, then install the cask before the formula with a shared cache.
+Check the first launch and the version that actually starts after an update.
+If macOS blocks launch, record the alert and distribution path. Correct the
+release artifact. Do not remove quarantine, bypass Gatekeeper or change trust.
 
 ## Release automation for direct apps
 
