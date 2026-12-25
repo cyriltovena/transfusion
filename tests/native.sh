@@ -56,7 +56,45 @@ PLIST
 done
 "$tmp/test" "$tmp"
 for i in {1..30}; do
-    if [[ -f $tmp/relaunched ]]; then echo "Native fixtures passed"; exit 0; fi
+    if [[ -f $tmp/relaunched ]]; then break; fi
     sleep 0.1
 done
-exit 1
+test -f "$tmp/relaunched"
+echo "Native fixtures passed"
+
+# A cask receipt names the staged path. Homebrew leaves a link there to the installed app.
+clang "${flags[@]}" -arch arm64 -arch x86_64 tests/casks.m -framework Foundation -o "$tmp/casks"
+prefix="$tmp/cask"
+mkdir -p "$prefix"/{Apps/Pulse.app/Contents/MacOS,bin,var/homebrew/pinned_casks}
+cp /usr/bin/true "$prefix/Apps/Pulse.app/Contents/MacOS/Pulse"
+cat > "$prefix/bin/brew" <<'SH'
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+case "$*" in
+    "info --json=v2 --cask cyriltovena/tap/cyriltovena-pulse")
+        echo '{"casks":[{"full_token":"cyriltovena/tap/cyriltovena-pulse","installed":"1.0.0","version":"2.0.0","outdated":true,"pinned":false}]}'
+        exit 0 ;;
+    init) version=1.0.0 ;;
+    "upgrade --cask cyriltovena/tap/cyriltovena-pulse") version=2.0.0 ;;
+    *) exit 2 ;;
+esac
+root=Caskroom/cyriltovena-pulse
+mkdir -p "$root/.metadata" "$root/$version/archive"
+ln -s "$PWD/Apps/Pulse.app" "$root/$version/archive/Pulse.app"
+cat > "$root/.metadata/INSTALL_RECEIPT.json" <<JSON
+{"source":{"tap":"cyriltovena/tap","version":"$version"},"uninstall_artifacts":[{"app":["archive/Pulse.app"]}]}
+JSON
+cat > Apps/Pulse.app/Contents/Info.plist <<PLIST
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>Pulse</string>
+<key>CFBundleIdentifier</key><string>dev.cyriltovena.pulse</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+</dict></plist>
+PLIST
+SH
+chmod +x "$prefix/bin/brew"
+"$prefix/bin/brew" init
+cp -R "$prefix/Apps" "$prefix/Copy"
+"$tmp/casks" "$prefix"
+echo "Cask fixtures passed"

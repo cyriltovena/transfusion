@@ -1,0 +1,33 @@
+#import "../native/homebrew.h"
+#import <assert.h>
+
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        assert(argc == 2);
+        NSString *prefix = canonical([NSString stringWithUTF8String:argv[1]]);
+        NSString *exe = [prefix stringByAppendingString:@"/Apps/Pulse.app/Contents/MacOS/Pulse"];
+        NSMutableDictionary *config = [@{@"current":@"1.0.0", @"bundle_id":@"dev.cyriltovena.pulse",
+            @"formula":@"cyriltovena/tap/pulse"} mutableCopy];
+        assert(!detectKeg(config, [prefix stringByAppendingString:@"/Copy/Pulse.app/Contents/MacOS/Pulse"], @[prefix]));
+        config[@"bundle_id"] = @"org.example.pulse";
+        assert(!detectKeg(config, exe, @[prefix]));
+        config[@"bundle_id"] = @"dev.cyriltovena.pulse";
+        config[@"formula"] = @"cyriltovena/other/pulse";
+        assert(!detectKeg(config, exe, @[prefix]));
+        config[@"formula"] = @"cyriltovena/tap/pulse";
+        TFKeg *keg = detectKeg(config, exe, @[prefix]);
+        assert(keg && [keg probe:nil] == TFUnavailable);
+        assert([keg probe:@"3.0.0"] == TFUnavailable);
+        assert([keg probe:@"2.0.0"] == TFReady);
+        NSString *pin = [prefix stringByAppendingString:@"/var/homebrew/pinned_casks/cyriltovena-pulse"];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        assert([fm createSymbolicLinkAtPath:pin withDestinationPath:@"missing" error:nil]);
+        assert([keg probe:@"2.0.0"] == TFPinned && ![keg upgrade:@"2.0.0"]);
+        assert([fm removeItemAtPath:pin error:nil]);
+        assert([[keg upgrade:@"2.0.0"] isEqual:[prefix stringByAppendingString:@"/Apps/Pulse.app"]]);
+        assert(![keg target:@"1.0.0"]);
+        assert([fm removeItemAtPath:[prefix stringByAppendingString:
+            @"/Caskroom/cyriltovena-pulse/2.0.0/archive/Pulse.app"] error:nil]);
+        assert(![keg target:@"2.0.0"]);
+    }
+}

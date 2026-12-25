@@ -13,7 +13,7 @@ Package {
 }
 EOF
 cp "$root/tests/consumer.txt" main.blood
-if [ "$#" -eq 0 ]; then set -- github:cyriltovena/transfusion@v0.1.0-alpha.5; fi
+if [ "$#" -eq 0 ]; then set -- github:cyriltovena/transfusion@v0.1.0-alpha.6; fi
 blood pkg add "$@" --allow-ffi
 cat package.blood
 blood check
