@@ -1,13 +1,13 @@
 # Transfusion
 
 A shared updater for [Blood](https://blood-lang.org/) apps. MIT. Preview
-`v0.1.0-alpha.5`, tested with Blood 0.0.23. The host owns the changelog,
+`v0.1.0-alpha.6`, tested with Blood 0.0.23. The host owns the changelog,
 the automatic update preference and the decision to quit.
 
 ## Install or upgrade
 
 ```sh
-blood pkg add github:cyriltovena/transfusion@v0.1.0-alpha.5 --allow-ffi
+blood pkg add github:cyriltovena/transfusion@v0.1.0-alpha.6 --allow-ffi
 ```
 
 For an existing dependency, change its Git tag and add `allow_ffi: true` on
@@ -214,7 +214,7 @@ asset URLs enter the installer. Linux and Windows have no native installer
 or network client here. They return `.Failed(.Unsupported)` and can use
 the pure API. The package still needs its FFI grant.
 
-- **Homebrew** supports standard Intel and Apple Silicon prefixes, selected
+- **Homebrew formulae** support standard Intel and Apple Silicon prefixes, selected
   from the resolved process path. The current Cellar version, opt link,
   tap receipt, executable and applicable bundle ID must agree. Supported
   layouts are `bin/<formula>` and `libexec/<Name>.app/Contents/MacOS/<exe>`.
@@ -225,6 +225,14 @@ the pure API. The package still needs its FFI grant.
   writes. Homebrew controls dependencies. A stale tap stays manual until
   refreshed separately. The helper waits up to 60 seconds for host exit
   and opens the verified new keg target without replaying old arguments.
+- **Homebrew casks** use the same host configuration and Homebrew state.
+  Set `formula: "owner/tap/name"` and the app's `bundle_id`. The library
+  checks for the corresponding `owner/tap/owner-name` cask in the standard
+  Intel and Apple silicon prefixes. Its receipt, staged link, running app,
+  identifier and version must agree. The native installer checks the pin,
+  installed version, available version and full token before invoking
+  `brew upgrade --cask owner/tap/owner-name`. It rechecks the replacement
+  at the same path before restart. A manual copy does not match the link.
 - **Direct apps** must live directly in /Applications or ~/Applications.
   Transfusion checks the running executable, bundle identity, version,
   code signature and required signing settings. Installation also requires

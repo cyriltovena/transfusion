@@ -25,14 +25,9 @@ static NSDictionary *json(NSData *data) {
     return data ? dictionary([NSJSONSerialization JSONObjectWithData:data options:0 error:nil]) : nil;
 }
 
-static BOOL pinned(NSString *prefix, NSString *name) {
-    NSString *path = [prefix stringByAppendingFormat:@"/var/homebrew/pinned/%@", name];
-    struct stat st;
-    return lstat(path.fileSystemRepresentation, &st) == 0 || errno != ENOENT;
-}
-
 @interface TFKeg : NSObject
 @property(copy) NSString *prefix, *formula, *version, *relative, *bundleID;
+@property(copy) NSString *caskExecutable;
 - (NSString *)target:(NSString *)version;
 - (TFSource)probe:(NSString *)next;
 - (NSString *)upgrade:(NSString *)next __attribute__((objc_direct));
@@ -41,7 +36,52 @@ static BOOL pinned(NSString *prefix, NSString *name) {
 @implementation TFKeg
 - (NSString *)name { return self.formula.lastPathComponent; }
 
+- (BOOL)pinned {
+    NSString *dir = self.caskExecutable ? @"pinned_casks" : @"pinned";
+    NSString *path = [self.prefix stringByAppendingFormat:@"/var/homebrew/%@/%@", dir, self.name];
+    struct stat st;
+    return lstat(path.fileSystemRepresentation, &st) == 0 || errno != ENOENT;
+}
+
+// A cask moves its bundle outside the prefix. Require the exact receipt and
+// staged link to this executable, including after Homebrew replaces the app.
+- (NSString *)caskTarget:(NSString *)version {
+    NSString *root = [self.prefix stringByAppendingFormat:@"/Caskroom/%@", self.name];
+    NSString *receipt = [root stringByAppendingString:@"/.metadata/INSTALL_RECEIPT.json"];
+    if (![canonical(receipt) isEqual:receipt]) return nil;
+    NSDictionary *tab = json([NSData dataWithContentsOfFile:receipt]);
+    NSDictionary *source = dictionary(tab[@"source"]);
+    if (![source[@"tap"] isEqual:self.formula.stringByDeletingLastPathComponent] ||
+        ![source[@"version"] isEqual:version]) return nil;
+    NSString *exe = self.caskExecutable;
+    NSString *app = exe.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+    if (![app.pathExtension isEqual:@"app"] || ![canonical(exe) isEqual:exe] ||
+        ![NSFileManager.defaultManager isExecutableFileAtPath:exe]) return nil;
+    // NSBundle caches Info.plist for the lifetime of the running process.
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfURL:
+        [NSURL fileURLWithPath:[app stringByAppendingString:@"/Contents/Info.plist"]] error:nil];
+    if (![info[@"CFBundleIdentifier"] isEqual:self.bundleID] ||
+        ![info[@"CFBundleShortVersionString"] isEqual:version] ||
+        ![info[@"CFBundleExecutable"] isEqual:exe.lastPathComponent] ||
+        ![[app stringByAppendingFormat:@"/Contents/MacOS/%@", exe.lastPathComponent] isEqual:exe]) return nil;
+    NSArray *artifacts = tab[@"uninstall_artifacts"];
+    if (![artifacts isKindOfClass:NSArray.class]) return nil;
+    for (id artifact in artifacts) {
+        id paths = dictionary(artifact)[@"app"];
+        if (![paths isKindOfClass:NSArray.class] || ![paths count]) continue;
+        NSString *path = [paths firstObject];
+        if (![path isKindOfClass:NSString.class] || path.isAbsolutePath ||
+            [path.pathComponents containsObject:@".."] || ![path.lastPathComponent isEqual:app.lastPathComponent]) continue;
+        NSString *link = [root stringByAppendingFormat:@"/%@/%@", version, path];
+        struct stat st;
+        if ([canonical(link.stringByDeletingLastPathComponent) isEqual:link.stringByDeletingLastPathComponent] &&
+            lstat(link.fileSystemRepresentation, &st) == 0 && S_ISLNK(st.st_mode) && [canonical(link) isEqual:app]) return app;
+    }
+    return nil;
+}
+
 - (NSString *)target:(NSString *)version {
+    if (self.caskExecutable) return [self caskTarget:version];
     NSString *root = [self.prefix stringByAppendingFormat:@"/Cellar/%@/%@", self.name, version];
     NSString *opt = [self.prefix stringByAppendingFormat:@"/opt/%@", self.name];
     if (![canonical(opt) isEqual:root]) return nil;
@@ -90,21 +130,25 @@ static BOOL pinned(NSString *prefix, NSString *name) {
 
 - (TFSource)probe:(NSString *)next {
     if (![self target:self.version]) return TFUnknown;
-    if (pinned(self.prefix, self.name)) return TFPinned;
+    if ([self pinned]) return TFPinned;
     if (!next.length) return TFUnavailable;
-    NSArray *rows = json([self brew:@[@"info", @"--json=v2", @"--formula", self.formula]])[@"formulae"];
+    BOOL cask = self.caskExecutable != nil;
+    NSArray *args = @[@"info", @"--json=v2", cask ? @"--cask" : @"--formula", self.formula];
+    NSArray *rows = json([self brew:args])[cask ? @"casks" : @"formulae"];
     if (![rows isKindOfClass:NSArray.class] || rows.count != 1) return TFUnavailable;
     NSDictionary *row = dictionary(rows.firstObject);
-    if (![row[@"full_name"] isEqual:self.formula] || ![row[@"linked_keg"] isEqual:self.version]) return TFUnavailable;
+    if (![row[cask ? @"full_token" : @"full_name"] isEqual:self.formula] ||
+        ![row[cask ? @"installed" : @"linked_keg"] isEqual:self.version]) return TFUnavailable;
+    NSString *latest = cask ? row[@"version"] : dictionary(row[@"versions"])[@"stable"];
     if ([row[@"pinned"] isEqual:@YES]) return TFPinned;
     if (row[@"pinned"] != (__bridge id)kCFBooleanFalse || row[@"outdated"] != (__bridge id)kCFBooleanTrue ||
-        ![dictionary(row[@"versions"])[@"stable"] isEqual:next]) return TFUnavailable;
+        ![latest isEqual:next]) return TFUnavailable;
     return TFReady;
 }
 
 - (NSString *)upgrade:(NSString *)next {
-    if ([self probe:next] != TFReady || pinned(self.prefix, self.name) || ![self target:self.version]) return nil;
-    if (![self brew:@[@"upgrade", @"--formula", self.formula]]) return nil;
+    if ([self probe:next] != TFReady || [self pinned] || ![self target:self.version]) return nil;
+    if (![self brew:@[@"upgrade", self.caskExecutable ? @"--cask" : @"--formula", self.formula]]) return nil;
     return [self target:next];
 }
 @end
@@ -116,6 +160,18 @@ static TFKeg *detectKeg(NSDictionary *config, NSString *exe, NSArray<NSString *>
     NSString *version = config[@"current"];
     if ([version hasPrefix:@"v"]) version = [version substringFromIndex:1];
     if (!matches(version, @"[0-9]+\\.[0-9]+\\.[0-9]+")) return nil;
+    if (exe.length && [config[@"bundle_id"] length] && [exe containsString:@".app/Contents/MacOS/"]) {
+        NSString *owner = formula.pathComponents.firstObject;
+        for (NSString *prefix in prefixes) {
+            TFKeg *cask = [TFKeg new];
+            cask.prefix = prefix;
+            cask.formula = [formula.stringByDeletingLastPathComponent stringByAppendingFormat:@"/%@-%@", owner, name];
+            cask.version = version;
+            cask.bundleID = config[@"bundle_id"];
+            cask.caskExecutable = exe;
+            if ([cask target:version]) return cask;
+        }
+    }
     for (NSString *prefix in prefixes) {
         NSString *root = [prefix stringByAppendingFormat:@"/Cellar/%@/%@/", name, version];
         if (![exe hasPrefix:root]) continue;
