@@ -1,0 +1,35 @@
+namespace transfusion
+
+priv fn read_response(current: str, response: str) -> Option<Option<Release>> {
+    let result: Option<Option<Release>> = try from_github(current, response)
+    result
+}
+
+test "reports broken responses and accepts empty notes" {
+    assert read_response("1.0.0", "{}") is .None
+    assert read_response("1.0.0", r#"{"tag_name":"vbad","body":null,"draft":false,"prerelease":false}"#) is .None
+    assert read_response("1.0.0", r#"{"tag_name":"v2.0.0","body":null,"draft":false,"prerelease":false}"#) is .Some(.Some(r)) && r.notes.is_empty()
+}
+
+test "exposes the changelog and compares numeric parts" {
+    let json = r#"{"tag_name":"v1.10.0","body":"Fix capture","draft":false,"prerelease":false,"id":1}"#
+    let release = read_response("1.9.9", json)
+    assert release is .Some(.Some(r)) && r.version == "1.10.0" && r.notes == "Fix capture"
+    assert read_response("v1.10.0", json) is .Some(.None)
+    assert read_response("2.0.0", json) is .Some(.None)
+}
+
+test "rejects unstable releases even with a stable flag" {
+    assert read_response("1.0.0", r#"{"tag_name":"v2.0.0-rc.1","body":null,"draft":false,"prerelease":false}"#) is .Some(.None)
+    assert read_response("1.0.0", r#"{"tag_name":"v2.0.0","body":null,"draft":true,"prerelease":false}"#) is .Some(.None)
+}
+
+test "never replaces a Homebrew installation directly" {
+    assert action(.Homebrew(.Pinned), false) is .ShowRelease
+    assert action(.Homebrew(.Unavailable), false) is .ShowRelease
+    assert action(.Homebrew(.Ready), false) is .UpgradeFormula
+    assert action(.Homebrew(.Ready), true) is .Defer
+    assert action(.Direct, true) is .Defer
+    assert action(.Direct, false) is .AskSparkle
+    assert action(.Unknown, false) is .ShowRelease
+}

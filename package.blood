@@ -1,0 +1,5 @@
+Package {
+    name: "transfusion"
+    version: "0.1.0-alpha.1"
+    deps: [Dep { name: "semver", source: .Blood }]
+}

@@ -1,0 +1,55 @@
+namespace transfusion
+
+/// Display data only. Never use release text as an install command or trust anchor.
+pub struct Release {
+    pub version: str
+    pub notes: str
+}
+
+@derive(std.Json)
+priv struct GitHubRelease {
+    tag_name: str
+    body: Option<str>
+    draft: bool
+    prerelease: bool
+}
+
+priv fn version(text: str) -> semver.Version fails { semver.Error } {
+    if text.starts_with("v") { return semver.Version.parse(text[1..].clone())? }
+    semver.Version.parse(text)?
+}
+
+/// Read one GitHub release response. A malformed response is distinct from no update.
+pub fn from_github(current: str, response: str) -> Option<Release> fails { std.json.Bad, semver.Error } {
+    let installed = version(current)?
+    let item: GitHubRelease = std.json.decode(response)?
+    if item.draft || item.prerelease { return .None }
+    let next = version(item.tag_name)?
+    if !next.pre.is_empty() || installed.cmp_precedence(next) != .Less { return .None }
+    let notes = match item.body {
+        .Some(s) => s.clone()
+        .None => ""
+    }
+    .Some(Release { version: next.to_str(), notes })
+}
+
+@derive(Copy)
+pub enum Formula { Ready, Pinned, Unavailable }
+
+@derive(Copy)
+pub enum Installation { Direct, Homebrew(Formula), Unknown }
+
+@derive(Copy)
+pub enum Action { ShowRelease, AskSparkle, UpgradeFormula, Defer }
+
+/// Decide what to offer after the provider checked availability. Recheck before restart.
+pub fn action(installation: Installation, busy: bool) -> Action {
+    match installation {
+        .Unknown => .ShowRelease
+        .Homebrew(.Pinned) => .ShowRelease
+        .Homebrew(.Unavailable) => .ShowRelease
+        _ if busy => .Defer
+        .Direct => .AskSparkle
+        .Homebrew(.Ready) => .UpgradeFormula
+    }
+}
