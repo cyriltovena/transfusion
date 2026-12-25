@@ -1,28 +1,18 @@
 # Transfusion
 
 A shared updater for [Blood](https://blood-lang.org/) apps. MIT. Preview
-`v0.1.0-alpha.8`, tested with Blood 0.0.23. The host owns the changelog,
+`v0.1.0-alpha.9`, tested with Blood 0.0.23. The host owns the changelog,
 the automatic update preference and the decision to quit.
 
 ## Install or upgrade
 
 ```sh
-blood pkg add github:cyriltovena/transfusion@v0.1.0-alpha.8 --allow-ffi
+blood pkg add github:cyriltovena/transfusion@v0.1.0-alpha.9 --allow-ffi --allow-callback tf_inspect
 ```
 
-The command above installs the published preview. **On this development
-branch**, use a commit pin and grant the package's read-only worker callback.
-For example, from a clean consumer using a local Transfusion checkout:
-
-```sh
-repo=/absolute/path/to/transfusion
-blood pkg add "file://$repo" --rev "$(git -C "$repo" rev-parse HEAD)" \
-  --allow-ffi --allow-callback tf_inspect
-```
-
-For an existing dependency, keep `allow_ffi: true` and add
-`allow_callbacks: ["tf_inspect"]` to the Transfusion `Dep` alongside the new
-revision. Run `blood pkg update transfusion`. Commit the manifest and lock.
+For an existing dependency, set `tag: "v0.1.0-alpha.9"`, keep `allow_ffi: true`
+and add `allow_callbacks: ["tf_inspect"]` to the Transfusion `Dep`.
+Run `blood pkg update transfusion`. Commit the manifest and lock.
 Blood checks the grant for all targets, including read-only and cross-platform
 consumers. Transfusion implements the callback. The host supplies no new code.
 Indirect workspace grants must cover the path to Transfusion.
