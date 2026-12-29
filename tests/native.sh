@@ -9,9 +9,16 @@ if [[ -n ${SPARKLE_SDK:-} ]]; then
     clang "${flags[@]}" -F"$SPARKLE_SDK" -fsyntax-only native/driver.m
 fi
 clang "${flags[@]}" -arch arm64 -arch x86_64 tests/native.m "$tmp/inspect.dylib" -Wl,-rpath,@loader_path -framework AppKit -framework Foundation -framework Security -o "$tmp/test"
-for name in pulse bloodshot leech; do
+for name in pulse bloodclip leech; do
     prefix="$tmp/opt/homebrew"
-    if [[ $name == bloodshot ]]; then prefix="$tmp/usr/local"; fi
+    if [[ $name == bloodclip ]]; then
+        prefix="$tmp/usr/local"
+        app=BloodClip
+        bundle_id=dev.cyriltovena.bloodshot
+    elif [[ $name == pulse ]]; then
+        app=Pulse
+        bundle_id=dev.cyriltovena.pulse
+    fi
     mkdir -p "$prefix"/{bin,opt,var/homebrew/pinned}
     cat > "$prefix/bin/brew" <<'SH'
 #!/bin/sh
@@ -39,15 +46,13 @@ SH
             printf '#!/bin/sh\ntouch "%s/relaunched"\n' "$tmp" > "$keg/bin/leech"
             chmod +x "$keg/bin/leech"
         else
-            app=Pulse
-            if [[ $name == bloodshot ]]; then app=Bloodshot; fi
             contents="$keg/libexec/$app.app/Contents"
             mkdir -p "$contents/MacOS"
             cp /usr/bin/true "$contents/MacOS/$app"
             cat > "$contents/Info.plist" <<PLIST
 <plist version="1.0"><dict>
 <key>CFBundleExecutable</key><string>$app</string>
-<key>CFBundleIdentifier</key><string>dev.cyriltovena.$name</string>
+<key>CFBundleIdentifier</key><string>$bundle_id</string>
 <key>CFBundleShortVersionString</key><string>$version</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 </dict></plist>

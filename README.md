@@ -142,8 +142,12 @@ and the Leech app bundle, set `formula: "cyriltovena/tap/leech"` and
 `bundle_id: "com.github.cyriltovena.leech"`. Transfusion needs the bundle ID
 to identify the app cask and ignores it for the formula's `bin/leech`.
 
-For Bloodshot, use its formula and bundle ID.
-Omit both fields for GitHub metadata only. Use `probe_formula: false` for
+For [BloodClip](https://github.com/cyriltovena/bloodclip), set
+`repo: "cyriltovena/bloodclip"`, `formula: "cyriltovena/tap/bloodclip"` and
+`bundle_id: "dev.cyriltovena.bloodshot"`. BloodClip kept its original macOS
+bundle ID when the app changed names.
+
+Omit `formula` and `bundle_id` for GitHub metadata only. Use `probe_formula: false` for
 local receipt and pin checks without any brew process. The default is true.
 Leave `install_ui` false for no UI. True shows only native install progress.
 

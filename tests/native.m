@@ -157,18 +157,23 @@ static void checkLive(void) {
     NSLog(@"HTTPS %@", json(data)[@"tag_name"]);
 }
 
-static void checkKeg(NSString *prefix, NSString *name) {
-    NSString *app = name.capitalizedString;
-    BOOL binary = [name isEqual:@"leech"];
-    NSString *relative = binary ? @"bin/leech" :
-        [NSString stringWithFormat:@"libexec/%@.app/Contents/MacOS/%@", app, app];
+static void checkKeg(NSString *prefix, NSString *name, NSString *app, NSString *bundleID) {
+    BOOL binary = app == nil;
+    NSString *target = binary ? [@"bin/" stringByAppendingString:name] :
+        [NSString stringWithFormat:@"libexec/%@.app", app];
+    NSString *relative = binary ? target : [target stringByAppendingFormat:@"/Contents/MacOS/%@", app];
     NSString *exe = [prefix stringByAppendingFormat:@"/Cellar/%@/1.0.0/%@", name, relative];
     NSDictionary *config = @{@"current":@"1.0.0", @"formula":[@"cyriltovena/tap/" stringByAppendingString:name],
         @"cask":[@"cyriltovena/tap/cyriltovena-" stringByAppendingString:name],
-        @"bundle_id":[@"dev.cyriltovena." stringByAppendingString:name]};
+        @"bundle_id":bundleID};
     assert(!detectKeg(config, @"/tmp/elsewhere", @[prefix]));
     assert(!detectKeg(config, exe, @[@"/unrelated"]));
     NSMutableDictionary *wrong = config.mutableCopy;
+    if ([name isEqual:@"bloodclip"]) {
+        wrong[@"bundle_id"] = @"dev.cyriltovena.bloodclip";
+        assert(!detectKeg(wrong, exe, @[prefix]));
+        wrong[@"bundle_id"] = bundleID;
+    }
     wrong[@"formula"] = [@"other/tap/" stringByAppendingString:name];
     assert(!detectKeg(wrong, exe, @[prefix]));
     wrong[@"formula"] = @"--unsafe";
@@ -197,7 +202,8 @@ static void checkKeg(NSString *prefix, NSString *name) {
     assert(!tf_install(8) && tf_install(9) && !tf_install(9));
     spin(TFInstalling);
     assert(tf_load().code == TFRestartRequired && tf_load().percent == 100);
-    assert([current.launchPath containsString:@"/2.0.0/"]);
+    NSString *expected = [prefix stringByAppendingFormat:@"/Cellar/%@/2.0.0/%@", name, target];
+    assert([current.launchPath isEqual:expected]);
     assert(!tf_finish_quit(8));
     if (binary) {
         assert(tf_finish_quit(9) && !tf_finish_quit(9));
@@ -222,9 +228,9 @@ int main(int argc, char **argv) {
         checkOptOut();
         checkDirect();
         if (getenv("TF_LIVE")) checkLive();
-        for (NSString *name in @[@"pulse", @"bloodshot", @"leech"]) {
-            NSString *suffix = [name isEqual:@"bloodshot"] ? @"/usr/local" : @"/opt/homebrew";
-            checkKeg([root stringByAppendingString:suffix], name);
-        }
+        NSString *prefix = [root stringByAppendingString:@"/opt/homebrew"];
+        checkKeg(prefix, @"pulse", @"Pulse", @"dev.cyriltovena.pulse");
+        checkKeg([root stringByAppendingString:@"/usr/local"], @"bloodclip", @"BloodClip", @"dev.cyriltovena.bloodshot");
+        checkKeg(prefix, @"leech", nil, @"com.github.cyriltovena.leech");
     }
 }
