@@ -8,6 +8,8 @@ pub struct Config {
     pub formula: str = ""
     pub bundle_id: str = ""
     pub probe_formula: bool = true
+    /// Allow Updater to fast-forward a verified stale tap. Session stays read-only.
+    pub refresh_tap: bool = false
     pub install_ui: bool = false
 }
 
@@ -42,6 +44,7 @@ pub extern service Native {
     priv fn uptime() -> f64 = "tf_uptime"
     priv fn begin(flow: Flow, config: [u8]) -> bool = "tf_begin"
     priv fn check(id: u64) = "tf_check"
+    priv fn retry(id: u64) -> bool = "tf_retry"
     priv fn start(flow: Flow) -> bool = "tf_start"
     priv fn fixture(id: u64, body: [u8]) = "tf_fixture"
     priv fn size(id: u64, field: u64) -> u64 = "tf_size"
@@ -70,6 +73,7 @@ priv struct NativeConfig {
     cask: str
     bundle_id: str
     probe_formula: bool
+    refresh_tap: bool
     install_ui: bool
 }
 
@@ -82,7 +86,8 @@ priv fn encode_config(config: Config) -> str {
     std.json.encode(NativeConfig {
         request, repo: config.repo.clone(),
         current, formula, cask, bundle_id: config.bundle_id.clone(),
-        probe_formula: config.probe_formula, install_ui: config.install_ui
+        probe_formula: config.probe_formula, refresh_tap: config.refresh_tap,
+        install_ui: config.install_ui
     })
 }
 
@@ -135,6 +140,7 @@ priv fn receive(f: Flow) -> Option<Release> needs { Native } {
         current: std.text.from_utf8(read_bytes(f.token, 1)) ?? ""
     }
     let reply = response_metadata(f, config)
+    if !f.offline && transient(config, reply) && Native.retry(f.token) { return .None }
     let next = f.clone()
     let item = evaluate(mut next, config, reply, read_bytes(f.token, 0))
     if next.code != CURRENT && next.code != AVAILABLE {

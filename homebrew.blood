@@ -50,10 +50,17 @@ priv struct FormulaReply { formulae: Vec<FormulaInfo> }
 @derive(std.Json)
 priv struct CaskReply { casks: Vec<CaskInfo> }
 
-priv fn eligibility(latest: str, target: str, pinned: bool, outdated: bool) -> Formula {
+// Stale is internal. It can request a metadata refresh, never an install.
+@derive(Copy)
+priv enum Probe { Ready, Pinned, Unavailable, Stale, InspectionFailed }
+
+priv fn eligibility(latest: str, target: str, pinned: bool, outdated: bool) -> Probe {
     if pinned { return .Pinned }
     if latest.is_empty() { return .InspectionFailed }
     if outdated && latest == target { return .Ready }
+    let local = semver.Version.parse(latest) catch { semver.Error { .. } => return .Unavailable }
+    let wanted = semver.Version.parse(target) catch { semver.Error { .. } => return .Unavailable }
+    if local.pre.is_empty() && wanted.pre.is_empty() && local.cmp_precedence(wanted) == .Less { return .Stale }
     .Unavailable
 }
 
@@ -65,7 +72,7 @@ priv struct BrewTarget {
     cask: bool
 }
 
-priv fn inspect_brew(body: str, expected: BrewTarget) -> Formula {
+priv fn inspect_brew(body: str, expected: BrewTarget) -> Probe {
     let name = expected.name
     let installed = expected.installed
     let target = expected.target
@@ -86,7 +93,7 @@ priv fn inspect_brew(body: str, expected: BrewTarget) -> Formula {
 
 // Parse the exact output from this worker attempt before releasing it.
 // No provider JSON or intermediate install authorization crosses the UI loop.
-priv fn inspect_output(request: str, data: [u8]) -> Formula {
+priv fn inspect_output(request: str, data: [u8]) -> Probe {
     if data.is_empty() || data.len() > 2097152 { return .InspectionFailed }
     let expected: BrewTarget = std.json.decode(request) catch { std.json.Bad { .. } => return .InspectionFailed }
     let body = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => return .InspectionFailed }

@@ -11,6 +11,12 @@ static NSString *runningExecutable(void) {
     return canonical([NSString stringWithUTF8String:path]);
 }
 
+// Only tf_start links the Git client. A Session cannot mutate a tap.
+typedef TFSource (*TFTapProbe)(TFKeg *, NSString *, BOOL (^)(void));
+static TFSource checkTap(TFKeg *keg, NSString *target, BOOL (^cancelled)(void)) {
+    return [keg check:target cancelled:cancelled];
+}
+
 typedef NSBundle *(*TFDirectProbe)(NSDictionary *, NSString *);
 
 @interface TFSession : NSObject <NSURLSessionDataDelegate>
@@ -19,7 +25,10 @@ typedef NSBundle *(*TFDirectProbe)(NSDictionary *, NSString *);
 }
 @property(atomic) BOOL cancelled; // Also read on the inspection queue.
 @property(copy) NSData *response;
+@property BOOL retried, permanentError;
+@property double expires;
 @property TFDirectProbe directProbe;
+@property TFTapProbe tapProbe;
 @property(copy) NSDictionary *config;
 @property(weak) NSURLSessionDataTask *request;
 @property(strong) NSMutableData *data;
@@ -81,7 +90,10 @@ static dispatch_queue_t inspectionQueue(void) {
     request.allHTTPHeaderFields = plan[@"headers"];
     NSURLSessionConfiguration *options = NSURLSessionConfiguration.ephemeralSessionConfiguration;
     options.timeoutIntervalForRequest = [plan[@"idle_timeout_seconds"] doubleValue];
-    options.timeoutIntervalForResource = [plan[@"total_timeout_seconds"] doubleValue];
+    double now = NSProcessInfo.processInfo.systemUptime;
+    if (!self.retried) self.expires = now + [plan[@"total_timeout_seconds"] doubleValue];
+    if (self.expires <= now) { flow.code = TFNetwork; return; }
+    options.timeoutIntervalForResource = self.expires - now;
     options.URLCache = nil;
     options.URLCredentialStorage = nil;
     options.HTTPCookieStorage = nil;
@@ -114,6 +126,8 @@ static dispatch_queue_t inspectionQueue(void) {
 // owns TLS, redirect refusal, cancellation and the streaming byte limit.
 - (void)complete:(NSHTTPURLResponse *)http error:(NSError *)error {
     if (flow.code != TFChecking) return;
+    self.permanentError = error && (![error.domain isEqual:NSURLErrorDomain] ||
+        (error.code != NSURLErrorTimedOut && error.code != NSURLErrorNetworkConnectionLost));
     NSDictionary *reply = @{
         @"url": http.URL.absoluteString ?: @"", @"status": @(http.statusCode),
         @"headers": http.allHeaderFields ?: @{}, @"network_error": error ? @YES : @NO,
@@ -136,8 +150,11 @@ static dispatch_queue_t inspectionQueue(void) {
         TFKeg *keg = detectKeg(self.config, exe, @[@"/opt/homebrew", @"/usr/local"]);
         NSString *target = [self.config[@"probe_formula"] boolValue] ? self.next : nil;
         if (self.cancelled) return;
-        TFSource source = keg ? [keg probe:target] :
-            (self.directProbe(self.config, exe) ? TFDirect : TFUnknown);
+        TFSource source;
+        if (!keg) source = self.directProbe(self.config, exe) ? TFDirect : TFUnknown;
+        else if (self.tapProbe) source = self.tapProbe(keg, target, ^BOOL{ return self.cancelled; });
+        else source = [keg probe:target];
+        if (source == TFStale) source = TFUnavailable;
         dispatch_async(dispatch_get_main_queue(), ^{
             if (flow.code != TFChecking) return;
             self.keg = keg;
@@ -154,6 +171,7 @@ static dispatch_queue_t inspectionQueue(void) {
             // Approval is scoped to this attempt. Recheck on the same worker
             // immediately before Homebrew revalidates the receipt and pin.
             TFSource result = [self.keg probe:self.next];
+            if (result == TFStale) result = TFUnavailable;
             NSString *path = result == TFReady ? [self.keg upgrade:self.next] : nil;
             dispatch_async(dispatch_get_main_queue(), ^{
                 flow.source = result;
@@ -227,6 +245,22 @@ void tf_check(uint64_t id) {
     }
 }
 
+// Keep the same owner and the original timeout budget across the one retry.
+// A queued retry must not revive a cancelled or replaced check.
+bool tf_retry(uint64_t token) {
+    TFSession *s = session(token);
+    if (!s || s->flow.code != TFResponse || s->flow.offline || s.retried || s.permanentError ||
+        s.expires - tf_uptime() < 2) return false;
+    s.retried = YES;
+    s.response = nil;
+    s.data = nil;
+    s->flow.code = TFChecking;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (s == current && !s.cancelled && s->flow.code == TFChecking) [s fetch];
+    });
+    return true;
+}
+
 bool tf_start(const TFFlow *next) {
     @autoreleasepool {
         TFSession *owner = session(next->token);
@@ -239,6 +273,7 @@ bool tf_start(const TFFlow *next) {
         current = s;
         if (!next->offline) {
             s.directProbe = directInstaller;
+            if ([s.config[@"refresh_tap"] boolValue]) s.tapProbe = checkTap;
             [s fetch];
         }
         return true;

@@ -38,3 +38,15 @@ test "only qualified Homebrew identities reach the macOS provider" {
     let native: NativeConfig = std.json.decode(encode_config(config))?
     assert native.current == "1.0.0" && native.formula == name && native.cask == "cyriltovena/tap/cyriltovena-leech"
 }
+
+test "only a verified unpinned older stable catalog can request a refresh" {
+    assert eligibility("1.0.0", "2.0.0", false, false) is .Stale
+    assert eligibility("1.1.0", "2.0.0", false, true) is .Stale
+    assert eligibility("1.1.0", "2.0.0", true, true) is .Pinned
+    for local in ["HEAD", "2.0.0", "3.0.0", "2.0.0-rc"] {
+        assert eligibility(local, "2.0.0", false, false) is .Unavailable
+    }
+    let config = Config { repo: "a/c", current: "1.0.0", formula: "a/b/c" }
+    let native: NativeConfig = std.json.decode(encode_config(config))?
+    assert !native.refresh_tap
+}

@@ -79,6 +79,10 @@ set -eu
 cd "$(dirname "$0")/.."
 case "$*" in
     "info --json=v2 --cask cyriltovena/tap/cyriltovena-pulse")
+        if [ -f stale ] && ! grep -qs '2.0.0' Library/Taps/cyriltovena/homebrew-tap/version; then
+            echo '{"casks":[{"full_token":"cyriltovena/tap/cyriltovena-pulse","installed":"1.0.0","version":"1.0.0","outdated":false,"pinned":false}]}'
+            exit 0
+        fi
         if [ -f change-pin ]; then
             if [ -f checked ]; then
                 echo '{"casks":[{"full_token":"cyriltovena/tap/cyriltovena-pulse","installed":"1.0.0","version":"2.0.0","outdated":true,"pinned":true}]}'
@@ -139,18 +143,21 @@ s = s[:a] + r'''
     int mode = atoi(getenv("TEST_MODE"));
     NSURL *url = [NSURL URLWithString:self.config[@"request"][@"url"]];
     if (mode == 7) url = [NSURL URLWithString:@"https://api.github.com/repos/other/repo/releases/latest"];
-    NSHTTPURLResponse *http = [[NSHTTPURLResponse alloc] initWithURL:url statusCode:mode == 4 ? 429 : 200
-        HTTPVersion:@"HTTP/1.1" headerFields:@{@"Retry-After":@"300"}];
+    if (!self.retried) self.expires = NSProcessInfo.processInfo.systemUptime + 30;
+    BOOL timeout = mode == 8 || (mode == 11 && !self.retried);
+    int status = mode == 4 ? 429 : (mode == 10 || ((mode == 9 || mode == 12) && !self.retried)) ? 504 : 200;
+    NSHTTPURLResponse *http = timeout ? nil : [[NSHTTPURLResponse alloc] initWithURL:url statusCode:status
+        HTTPVersion:@"HTTP/1.1" headerFields:mode == 4 ? @{@"Retry-After":@"300"} : @{}];
     NSString *json = @"{\"tag_name\":\"v2.0.0\",\"draft\":false,\"prerelease\":false,\"body\":null}";
     self.data = [[json dataUsingEncoding:NSUTF8StringEncoding] mutableCopy];
-    [self complete:http error:mode == 8 ? [NSError errorWithDomain:NSURLErrorDomain code:-1001 userInfo:nil] : nil];
+    [self complete:http error:timeout ? [NSError errorWithDomain:NSURLErrorDomain code:-1001 userInfo:nil] : nil];
 }
 ''' + s[b:]
 assert s.count('NSString *exe = runningExecutable();') == 1
 assert s.count('@[@"/opt/homebrew", @"/usr/local"]') == 1
 s = s.replace('NSString *exe = runningExecutable();', '''
         NSString *prefix = canonical(@(getenv("TEST_PREFIX")));
-        NSString *suffix = atoi(getenv("TEST_MODE")) >= 5 ? @"/Cellar/leech/1.0.0/bin/leech" :
+        NSString *suffix = (atoi(getenv("TEST_MODE")) == 5 || atoi(getenv("TEST_MODE")) == 6) ? @"/Cellar/leech/1.0.0/bin/leech" :
             @"/Apps/Pulse.app/Contents/MacOS/Pulse";
         NSString *exe = [prefix stringByAppendingString:suffix];''')
 s = s.replace('@[@"/opt/homebrew", @"/usr/local"]', '@[prefix]')
@@ -163,6 +170,9 @@ void tf_test_step(void) {
 uint64_t tf_test_mode(void) { return atoi(getenv("TEST_MODE")); }
 ''')
 PY
+    # Only the disposable host can use a local Git remote.
+    sed -i '' 's/@"https"/@"file"/' native/tap.h
+    sed -i '' 's|@"https://github.com/"|@(getenv("TEST_REMOTE"))|' native/homebrew.h
     blood build transfusion.main --release -o "$tmp/host-test"
 )
 prefix="$tmp/bridge"
@@ -171,6 +181,34 @@ cp /usr/bin/true "$prefix/Apps/Pulse.app/Contents/MacOS/Pulse"
 cp "$tmp/cask/bin/brew" "$prefix/bin/brew"
 "$prefix/bin/brew" init
 export TEST_PREFIX="$prefix"
+for mode in 9 10 11 12; do TEST_MODE=$mode "$tmp/host-test"; done
+export TEST_REMOTE="file://$tmp/origin/"
+remote="$tmp/origin/cyriltovena/homebrew-tap"
+tap="$prefix/Library/Taps/cyriltovena/homebrew-tap"
+git init -q -b main "$remote"
+for version in 1.0.0 2.0.0; do
+    echo "$version" > "$remote/version"
+    git -C "$remote" add version
+    git -C "$remote" -c user.name=test -c user.email=test@example.com -c commit.gpgsign=false commit -qm "$version"
+    if [[ $version == 1.0.0 ]]; then git clone -q "${TEST_REMOTE}cyriltovena/homebrew-tap" "$tap"; fi
+done
+touch "$prefix/stale"
+TEST_MODE=13 "$tmp/host-test" # default off
+TEST_MODE=16 "$tmp/host-test" # read-only Session even with refresh_tap
+git -C "$tap" switch -qc private-branch
+TEST_MODE=14 "$tmp/host-test"
+git -C "$tap" switch -q main
+touch "$tap/untracked"
+TEST_MODE=14 "$tmp/host-test" # dirty checkout
+rm "$tap/untracked"
+git -C "$tap" remote set-url origin "file://$tmp/other"
+TEST_MODE=14 "$tmp/host-test"
+git -C "$tap" remote set-url origin "${TEST_REMOTE}cyriltovena/homebrew-tap"
+test "$(cat "$tap/version")" = 1.0.0
+TEST_MODE=15 "$tmp/host-test"
+test "$(cat "$tap/version")" = 2.0.0
+test ! -e "$prefix/upgraded"
+rm "$prefix/stale"
 TEST_MODE=7 "$tmp/host-test"
 TEST_MODE=8 "$tmp/host-test"
 TEST_MODE=4 "$tmp/host-test"

@@ -46,6 +46,18 @@ priv fn decode_response(current: str, data: [u8]) -> Option<Option<Release>> {
     decoded
 }
 
+// Only the native client can replay a GET. The transport also checks the
+// particular network error, attempt count and remaining wall-clock budget.
+priv fn transient(config: Config, reply: Response) -> bool {
+    if reply.status == 0 { return reply.network_error && reply.url.is_empty() }
+    if reply.network_error || reply.url != endpoint(config.repo) || reply.url.is_empty() { return false }
+    if reply.status != 502 && reply.status != 503 && reply.status != 504 { return false }
+    for key in reply.headers.keys_view() {
+        if std.text.eq_ignore_ascii_case(key, "Retry-After") { return false }
+    }
+    !response_headers(reply).exhausted
+}
+
 // Use the same gate for native, simulated and host-supplied responses. No
 // failure can reach provider detection, even with a valid-looking JSON body.
 priv fn evaluate(mut f: Flow, config: Config, reply: Response, body: [u8]) -> Option<Release> {

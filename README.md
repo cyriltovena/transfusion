@@ -1,21 +1,22 @@
 # Transfusion
 
 A shared updater for [Blood](https://blood-lang.org/) apps. MIT. Preview
-`v0.1.0-alpha.10`, tested with Blood 0.0.30. The host owns the changelog,
+`v0.1.0-alpha.11`, tested with Blood 0.0.30. The host owns the changelog,
 the automatic update preference and the decision to quit.
 
 ## Install or upgrade
 
 Build with Blood 0.0.30. On Apple silicon use Apple Clang 17 or newer.
 For an existing alpha.9 consumer, update the toolchain and Blood package pins
-together. Run `blood pkg update` and review `blood pkg graph`. The public
-updater API and callback grant are unchanged.
+together. Run `blood pkg update` and review `blood pkg graph`. The callback
+grant is unchanged. For an existing alpha.10 consumer, the only new option
+is `Config.refresh_tap`. It defaults to false.
 
 ```sh
-blood pkg add github:cyriltovena/transfusion@v0.1.0-alpha.10 --allow-ffi --allow-callback tf_inspect
+blood pkg add github:cyriltovena/transfusion@v0.1.0-alpha.11 --allow-ffi --allow-callback tf_inspect
 ```
 
-For an existing dependency, set `tag: "v0.1.0-alpha.10"`, keep `allow_ffi: true`
+For an existing dependency, set `tag: "v0.1.0-alpha.11"`, keep `allow_ffi: true`
 and add `allow_callbacks: ["tf_inspect"]` to the Transfusion `Dep`.
 Run `blood pkg update transfusion`. Commit the manifest and lock.
 Blood checks the grant for all targets, including read-only and cross-platform
@@ -154,6 +155,9 @@ bundle ID when the app changed names.
 
 Omit `formula` and `bundle_id` for GitHub metadata only. Use `probe_formula: false` for
 local receipt and pin checks without any brew process. The default is true.
+Set `refresh_tap: true` only if a check may update the matching Homebrew
+catalog. This requires `Updater` and `probe_formula: true`. It works on manual
+checks and on automatic checks after host consent. `Session` stays read-only.
 Leave `install_ui` false for no UI. True shows only native install progress.
 
 ```blood
@@ -309,6 +313,10 @@ main thread. Only the main thread reads or writes the session record.
 The macOS client uses ephemeral native HTTPS for public GitHub releases.
 It refuses redirects, mismatched URLs, non-200 responses, invalid UTF-8
 and bodies over 1 MiB. Request and resource timeouts are 15 and 30 seconds.
+If time permits, the client waits one second and repeats the same GET once
+after HTTP 502, 503 or 504, or a timeout or lost connection before a reply.
+Both attempts share the original 30-second budget. Cancellation, rate limits,
+Retry-After, invalid replies and TLS failures do not trigger this retry.
 The stable SemVer comparison ignores build metadata. Neither notes nor
 asset URLs enter the installer. Linux and Windows have no native installer
 or network client here. They return `.Failed(.Unsupported)` and can use
@@ -339,9 +347,16 @@ and [HTTP Retry-After](https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.
   version in local `brew info --json=v2 --formula`, Transfusion rechecks
   eligibility and runs only `brew upgrade --formula owner/tap/name` using
   the matching absolute brew path. No global refresh, cleanup or direct
-  writes. Homebrew controls dependencies. A stale tap stays manual until
-  refreshed separately. The helper waits up to 60 seconds for host exit
+  writes. Homebrew controls dependencies. The helper waits up to 60 seconds for host exit
   and attempts to open the verified new keg target without replaying old arguments.
+- **Optional tap refresh** applies to formulae and casks. Only a verified,
+  unpinned package with an older stable catalog version qualifies. Git fetches
+  only the configured tap's main branch from its canonical HTTPS GitHub origin.
+  The checkout must be clean, on main, tracking origin/main and able to fast-forward.
+  No reset, stash, trust change or hook runs. Other configurations stay manual.
+  Transfusion repeats the receipt, pin and `brew info` checks. A failed refresh
+  never authorizes an install. Cancellation discards the result. A Git operation
+  already in progress may finish. Older apps may need `brew update` once.
 - **Homebrew casks** use the same host configuration and Homebrew state.
   Set `formula: "owner/tap/name"` and the app's `bundle_id`. The library
   checks for the corresponding `owner/tap/owner-name` cask in the standard

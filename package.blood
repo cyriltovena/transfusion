@@ -1,6 +1,6 @@
 Package {
     name: "transfusion"
-    version: "0.1.0-alpha.10"
+    version: "0.1.0-alpha.11"
     toolchain: "0.0.30"
     ffi: Ffi {
         symbols: ["tf_*"]

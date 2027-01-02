@@ -1,9 +1,10 @@
-// Homebrew is the only writer. Run these checks on a worker queue.
+// Homebrew alone installs packages. Git may fast-forward a verified tap. Run these checks on a worker queue.
 #import <Foundation/Foundation.h>
 #import "files.m"
+#import "tap.h"
 
 typedef NS_ENUM(uint64_t, TFSource) {
-    TFUnknown, TFUnavailable, TFPinned, TFReady, TFDirect, TFInspectionFailed
+    TFUnknown, TFUnavailable, TFPinned, TFReady, TFDirect, TFInspectionFailed, TFStale
 };
 
 static NSDictionary *json(NSData *data) {
@@ -30,6 +31,7 @@ static NSDictionary *inspect(NSDictionary *request) {
 @property(readonly) BOOL cask;
 - (NSString *)target:(NSString *)version;
 - (TFSource)probe:(NSString *)next;
+- (TFSource)check:(NSString *)next cancelled:(BOOL (^)(void))cancelled __attribute__((objc_direct));
 - (NSString *)upgrade:(NSString *)next __attribute__((objc_direct));
 @end
 
@@ -86,7 +88,40 @@ static NSDictionary *inspect(NSDictionary *request) {
     NSDictionary *target = @{@"name": self.formula, @"installed": self.version, @"target": next, @"cask": @(self.cask)};
     NSData *request = [NSJSONSerialization dataWithJSONObject:target options:0 error:nil];
     TFSource source = tf_inspect(TFBrewInfo, request.bytes, request.length, data.bytes, data.length, NULL, 0);
-    return source == TFReady || source == TFUnavailable || source == TFPinned ? source : TFInspectionFailed;
+    return source == TFReady || source == TFUnavailable || source == TFPinned || source == TFStale
+        ? source : TFInspectionFailed;
+}
+
+// Only the full updater can request this. Keep checks for Session read-only.
+- (TFSource)check:(NSString *)next cancelled:(BOOL (^)(void))cancelled {
+    TFSource source = [self probe:next];
+    if (source != TFStale) return source;
+    if (cancelled()) return TFUnavailable;
+    NSDictionary *verified = [self verify:self.version];
+    if (!verified || [verified[@"pinned"] boolValue]) return TFUnavailable;
+    // The Blood receipt verifier has already restricted all three components.
+    NSArray *parts = [self.formula componentsSeparatedByString:@"/"];
+    NSString *repo = [NSString stringWithFormat:@"%@/homebrew-%@", parts[0], parts[1]];
+    NSString *prefix = verified[@"prefix"];
+    NSString *root = [canonical(verified[@"brew"]) stringByDeletingLastPathComponent].stringByDeletingLastPathComponent;
+    if (![root isEqual:prefix] && ![root isEqual:[prefix stringByAppendingString:@"/Homebrew"]]) return TFUnavailable;
+    NSString *path = [root stringByAppendingFormat:@"/Library/Taps/%@", repo];
+    NSString *url = [@"https://github.com/" stringByAppendingString:repo];
+    if (![canonical(path) isEqual:path]) return TFUnavailable;
+    NSString *origin = tapGit(path, @[@"remote", @"get-url", @"origin"]);
+    if ([origin isEqual:[url stringByAppendingString:@".git"]]) url = origin;
+    if (!cleanTap(path, url) || cancelled()) return TFUnavailable;
+    if (!tapGit(path, @[@"fetch", @"--quiet", @"--no-tags", @"--no-recurse-submodules",
+        @"--no-auto-maintenance", @"--no-write-fetch-head", @"--refmap=", url,
+        @"refs/heads/main:refs/remotes/origin/main"])) return TFInspectionFailed;
+    if (cancelled() || !cleanTap(path, url)) return TFUnavailable;
+    verified = [self verify:self.version];
+    if (!verified || [verified[@"pinned"] boolValue] || cancelled()) return TFUnavailable;
+    if (!tapGit(path, @[@"merge", @"--ff-only", @"--no-autostash", @"--no-overwrite-ignore",
+        @"--no-edit", @"refs/remotes/origin/main"])) return TFInspectionFailed;
+    if (cancelled()) return TFUnavailable;
+    source = [self probe:next];
+    return source == TFStale ? TFUnavailable : source;
 }
 
 - (NSString *)upgrade:(NSString *)next {

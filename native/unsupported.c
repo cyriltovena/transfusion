@@ -7,6 +7,7 @@ void tf_store(const TFFlow *flow) {}
 double tf_uptime(void) { return 0; }
 bool tf_begin(const TFFlow *flow, const uint8_t *p, size_t n) { return false; }
 void tf_check(uint64_t id) {}
+bool tf_retry(uint64_t id) { return false; }
 bool tf_start(const TFFlow *flow) { return false; }
 void tf_fixture(uint64_t id, const uint8_t *body, size_t len) {}
 uint64_t tf_size(uint64_t id, uint64_t field) { return 0; }

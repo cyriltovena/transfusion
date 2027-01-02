@@ -176,7 +176,15 @@ priv fn locate(i: Inspection) -> Option<Location> needs { Native } {
 priv fn inspect_provider(kind: u64, input: [u8], data: [u8], mut output: [u8]) -> u64 needs { Native } {
     let text = std.text.from_utf8_slice(input) ?? ""
     // See TFInspection in native/homebrew.h. Zero always means rejection.
-    if kind == 2 { return source_code(.Homebrew(inspect_output(text, data))) }
+    if kind == 2 {
+        return match inspect_output(text, data) {
+            .Ready => source_code(.Homebrew(.Ready))
+            .Unavailable => source_code(.Homebrew(.Unavailable))
+            .Pinned => source_code(.Homebrew(.Pinned))
+            .InspectionFailed => source_code(.Homebrew(.InspectionFailed))
+            .Stale => 6
+        }
+    }
     if kind == 1 {
         let app: DirectApp = std.json.decode(text) catch { std.json.Bad { .. } => return 0 }
         if direct_allowed(app) && resolved(app.path) == app.path { return 1 }

@@ -85,3 +85,18 @@ test "strict HTTP dates are UTC, locale independent and anchored to response rec
     reply.headers.insert("Retry-After", "90")
     assert config.response(reply, "").retry_after_seconds is .None
 }
+
+test "retry only transient GET failures without a server delay" {
+    let c = Config { repo: "owner/repo", current: "1.0.0" }
+    for code in [502u64, 503u64, 504u64] {
+        let reply = Response { status: code, url: SAMPLE_ENDPOINT }
+        assert transient(c, reply)
+        reply.headers.insert("retry-after", "5")
+        assert !transient(c, reply)
+    }
+    for code in [200u64, 302u64, 403u64, 404u64, 429u64] {
+        assert !transient(c, Response { status: code, url: SAMPLE_ENDPOINT })
+    }
+    assert !transient(c, Response { status: 504, url: "https://other.invalid" })
+    assert transient(c, Response { status: 0, url: "", network_error: true })
+}
