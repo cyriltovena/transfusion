@@ -41,6 +41,7 @@ for target in macos-arm64 x86_64-apple-darwin; do
     fi
     strings -a "$tmp/full" > "$tmp/strings"
     grep -Fq 'org.sparkle-project.Sparkle' "$tmp/strings"
+    grep -qx '/usr/bin/git' "$tmp/strings"
     grep -qx 'upgrade' "$tmp/strings"
 
     cp "$root/tests/session.txt" main.blood
@@ -52,7 +53,7 @@ for target in macos-arm64 x86_64-apple-darwin; do
     grep -q ' _tf_inspect$' "$tmp/symbols"
     grep -Fq 'INSTALL_RECEIPT.json' "$tmp/strings"
     if grep -E 'TFDriver| _tf_(install|approve_sparkle|finish_quit|start|fixture)$' "$tmp/symbols" ||
-       grep -E '^upgrade:?$|^--ff-only$|Sparkle[.]framework|org[.]sparkle-project|Transfusion[.]bundle|Installing update|^/bin/sh$' "$tmp/strings"; then
+       grep -E '^upgrade:?$|^/usr/bin/git$|Sparkle[.]framework|org[.]sparkle-project|Transfusion[.]bundle|Installing update|^/bin/sh$' "$tmp/strings"; then
         echo "Unexpected installer in $target Session consumer" >&2
         exit 1
     fi
