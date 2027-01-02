@@ -4,9 +4,9 @@ Lock {
       name: "semver"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
-      ref: "refs/tags/v0.0.23"
-      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
-      hash: "blake3:e6ed821c361657d2a98fa0f7ad09438508887ef00a4cddc135691af8ba33ddd9"
+      ref: "refs/tags/v0.0.30"
+      commit: "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
+      hash: "blake3:dd10ce4f00c865015840f9fa7e0decf11b7ef15959ab69b0b5294a744d67c931"
       path: "pkg/semver"
     }
   ]

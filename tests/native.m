@@ -1,5 +1,12 @@
 #import "../native/updater.m"
 #import <assert.h>
+#import <stddef.h>
+
+// Keep both architectures in sync with the Blood layout test.
+_Static_assert(sizeof(TFFlow) == 128 && sizeof(TFScript) == 48, "updater state size");
+_Static_assert(offsetof(TFFlow, deadline) == 64 && offsetof(TFFlow, automatic) == 72 &&
+               offsetof(TFFlow, offline) == 73 && offsetof(TFFlow, plan) == 80 &&
+               offsetof(TFFlow, plan.restarted) == 120, "updater state offsets");
 
 static void spin(TFState state) {
     NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:20];

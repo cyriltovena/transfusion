@@ -1,16 +1,21 @@
 # Transfusion
 
 A shared updater for [Blood](https://blood-lang.org/) apps. MIT. Preview
-`v0.1.0-alpha.9`, tested with Blood 0.0.23. The host owns the changelog,
+`v0.1.0-alpha.10`, tested with Blood 0.0.30. The host owns the changelog,
 the automatic update preference and the decision to quit.
 
 ## Install or upgrade
 
+Build with Blood 0.0.30. On Apple silicon use Apple Clang 17 or newer.
+For an existing alpha.9 consumer, update the toolchain and Blood package pins
+together. Run `blood pkg update` and review `blood pkg graph`. The public
+updater API and callback grant are unchanged.
+
 ```sh
-blood pkg add github:cyriltovena/transfusion@v0.1.0-alpha.9 --allow-ffi --allow-callback tf_inspect
+blood pkg add github:cyriltovena/transfusion@v0.1.0-alpha.10 --allow-ffi --allow-callback tf_inspect
 ```
 
-For an existing dependency, set `tag: "v0.1.0-alpha.9"`, keep `allow_ffi: true`
+For an existing dependency, set `tag: "v0.1.0-alpha.10"`, keep `allow_ffi: true`
 and add `allow_callbacks: ["tf_inspect"]` to the Transfusion `Dep`.
 Run `blood pkg update transfusion`. Commit the manifest and lock.
 Blood checks the grant for all targets, including read-only and cross-platform
@@ -223,7 +228,7 @@ host callbacks. Consume the request once and clear the stored value.
 **Direct apps**. `.Sparkle` means the driver accepted the handoff.
 It does not confirm that macOS launched the replacement.
 Keep the normal host termination veto active and pump the event loop.
-Blood 0.0.23 returns `NSTerminateCancel` for a live window and queues
+Blood 0.0.30 returns `NSTerminateCancel` for a live window and queues
 `EV_QUIT(UI_QUIT_APP)`. Check the veto again on that event. If safe,
 perform normal loop teardown and exit. If busy, keep the app open.
 Transfusion never retries the quit request. Once safe, the host can quit
@@ -417,6 +422,8 @@ Do not publish test keys or ad hoc fixtures as production updates.
 ## Verification
 
 ```sh
+blood pkg fetch --frozen
+blood pkg graph
 blood check
 blood test
 blood lint
@@ -432,8 +439,8 @@ Consumer tests fetch the current local Git commit by default.
 Commit changes first or pass a specific Git source and revision. They use `nm` and `strings` on both release architectures
 to check the read-only and installer builds. Set `TF_LIVE=1` for public
 Leech HTTPS checks in native and consumer tests. The Intel consumer uses `blood build --lto full --target
-x86_64-apple-darwin` to avoid a Blood 0.0.23 LLVM relocation error.
-Set `BLOOD_ROOT` to an absolute Blood v0.0.23 source checkout for two
+x86_64-apple-darwin`.
+Set `BLOOD_ROOT` to an absolute Blood v0.0.30 source checkout for two
 additional tests. The consumer uses its local `pkg/objc` workspace member
 for a captured one-shot block. The signing test sends a simulated Sparkle
 quit request to the actual Blood window delegate in a disposable app.

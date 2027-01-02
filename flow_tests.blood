@@ -1,5 +1,16 @@
 namespace transfusion
 
+// Match the native assertions in tests/native.m, including padding before plan.
+test "the updater state matches the native callback layout" {
+    assert std.mem.size_of<Flow>() == 128
+    assert std.mem.size_of<Script>() == 48
+    assert std.mem.offset_of<Flow>("deadline") == 64
+    assert std.mem.offset_of<Flow>("automatic") == 72
+    assert std.mem.offset_of<Flow>("offline") == 73
+    assert std.mem.offset_of<Flow>("plan") == 80
+    assert std.mem.offset_of<Flow>("plan.restarted") == 120
+}
+
 test "a replacement owner cannot reset the daily deadline or reuse response data" {
     let first = attempt(Flow { token: 1 }, true, 10.0)
     assert first.code == CHECKING && first.automatic && first.deadline == 86410.0

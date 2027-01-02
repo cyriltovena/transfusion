@@ -16,6 +16,7 @@ cp "$root/tests/consumer.txt" main.blood
 if [ "$#" -eq 0 ]; then set -- "file://$root" --name transfusion --rev "$(git -C "$root" rev-parse HEAD)"; fi
 blood pkg add "$@" --allow-ffi --allow-callback tf_inspect
 cat package.blood
+blood pkg graph
 blood check
 blood run
 if [ "$(uname -s)" != Darwin ]; then exit 0; fi
@@ -88,7 +89,7 @@ OBJC
     echo "Live consumer passed"
 fi
 if [ -n "${BLOOD_ROOT:-}" ]; then
-    # Blood 0.0.23 only grants std.Unsafe to local objc workspace members.
+    # Use a local objc workspace member for its std.Unsafe helpers.
     mkdir pkg
     cp -R "$BLOOD_ROOT/pkg/objc" pkg/
     echo 'Workspace { members: [".", "pkg/objc"] }' > workspace.blood
